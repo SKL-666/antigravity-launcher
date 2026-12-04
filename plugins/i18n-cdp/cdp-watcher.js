@@ -1,0 +1,442 @@
+'use strict';
+
+const fs = require('fs');
+const http = require('http');
+const os = require('os');
+const path = require('path');
+const { USER_CONFIG_DIR, ensureUserConfig, createLogger } = require('../../kernel/config');
+const { shouldBlockLiveCdpInTest } = require('../../kernel/test-guard');
+const { buildInjectionPayload, getDictFingerprint } = require('./payload');
+
+const PID_FILE = path.join(USER_CONFIG_DIR, 'watcher.pid');
+const PORT_FILE = path.join(USER_CONFIG_DIR, 'watcher.port');
+
+/**
+ * Built-in plugin:// iframe prefixes allowed for UI localization.
+ * Prevents accidentally injecting into third-party Marketplace plugins or MCP Apps.
+ */
+const DEFAULT_BUILTIN_PLUGIN_PREFIXES = [
+  'plugin://swarm/',
+  'plugin://swarm--',
+  'plugin://antigravity/',
+  'plugin://antigravity--',
+  'plugin://agy/',
+  'plugin://agy--',
+  'plugin://google-antigravity/',
+  'plugin://google-antigravity--',
+  'plugin://builtin/',
+  'plugin://builtin--'
+];
+
+function isAllowedPluginIframeUrl(url, options = {}) {
+  if (!url || typeof url !== 'string') return false;
+  const lower = url.trim().toLowerCase();
+  if (!lower.startsWith('plugin://')) return false;
+  if (options.includeAllPluginIframes === true) return true;
+  const allowlist =
+    Array.isArray(options.pluginIframeAllowlist) && options.pluginIframeAllowlist.length > 0
+      ? options.pluginIframeAllowlist
+      : DEFAULT_BUILTIN_PLUGIN_PREFIXES;
+  return allowlist.some((prefix) => lower.startsWith(String(prefix || '').trim().toLowerCase()));
+}
+
+function shouldInjectTarget(target, options = {}) {
+  if (!target || !target.webSocketDebuggerUrl) return false;
+  const type = target.type || '';
+  if (!['page', 'iframe', 'webview'].includes(type)) return false;
+
+  const url = String(target.url || '');
+  if (!url) return false;
+  if (url.startsWith('devtools://') || url.startsWith('chrome://')) return false;
+
+  if (url.toLowerCase().startsWith('plugin://')) {
+    return isAllowedPluginIframeUrl(url, options);
+  }
+
+  if (url.startsWith('http://') || url.startsWith('https://')) {
+    try {
+      const parsed = new URL(url);
+      const host = parsed.hostname;
+      return host === '127.0.0.1' || host === 'localhost' || host === '::1' || host === '[::1]';
+    } catch (_err) {
+      // Unparseable target URL; exclude from injection.
+      return false;
+    }
+  }
+
+  return true;
+}
+
+function getDefaultAntigravityAppDataDir() {
+  if (process.platform === 'darwin') {
+    return path.join(os.homedir(), 'Library', 'Application Support', 'Antigravity');
+  }
+  return path.join(os.homedir(), '.config', 'Antigravity');
+}
+
+/**
+ * Read the actual active remote debugging port recorded by Electron in `DevToolsActivePort`.
+ */
+function readDevToolsActivePort(appDataDir = getDefaultAntigravityAppDataDir()) {
+  const portFile = path.join(appDataDir, 'DevToolsActivePort');
+  try {
+    const firstLine = fs.readFileSync(portFile, 'utf8').split(/\r?\n/)[0].trim();
+    const port = Number(firstLine);
+    if (Number.isInteger(port) && port >= 1 && port <= 65535) return port;
+    return null;
+  } catch (_err) {
+    // DevToolsActivePort absent when Electron was launched without remote debugging.
+    return null;
+  }
+}
+
+function getCandidateCdpPorts({ savedPort = null, preferredPort = 9222, appDataDir, explicitTestPort = null } = {}) {
+  if (shouldBlockLiveCdpInTest({ appDataDir, explicitTestPort })) {
+    return [];
+  }
+  const activePort = readDevToolsActivePort(appDataDir);
+  const candidates = [explicitTestPort, savedPort, activePort, preferredPort]
+    .map((p) => Number(p))
+    .filter((p) => Number.isInteger(p) && p >= 1 && p <= 65535);
+  return Array.from(new Set(candidates));
+}
+
+function fetchLocalJson(port, urlPath = '/json/list', timeoutMs = 2000) {
+  return new Promise((resolve, reject) => {
+    const req = http.get(
+      {
+        host: '127.0.0.1',
+        port: Number(port),
+        path: urlPath,
+        timeout: timeoutMs
+      },
+      (res) => {
+        let body = '';
+        res.setEncoding('utf8');
+        res.on('data', (chunk) => {
+          body += chunk;
+        });
+        res.on('end', () => {
+          if (res.statusCode !== 200) return reject(new Error(`HTTP ${res.statusCode}`));
+          try {
+            resolve(JSON.parse(body));
+          } catch (err) {
+            reject(err);
+          }
+        });
+      }
+    );
+    req.on('timeout', () => req.destroy(new Error('timeout')));
+    req.on('error', reject);
+  });
+}
+
+function runCdpCommands(wsUrl, commands, timeoutMs = 8000) {
+  return new Promise((resolve, reject) => {
+    if (typeof WebSocket !== 'function') {
+      return reject(new Error('当前 Node.js 版本不支持内置 WebSocket，请升级至 Node.js >= 22'));
+    }
+
+    let settled = false;
+    const ws = new WebSocket(wsUrl);
+    const pending = new Map();
+    const results = [];
+    let nextId = 1;
+
+    const finish = (err, value) => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(timer);
+      try {
+        ws.close();
+      } catch (_closeErr) {
+        // WebSocket may already be closed during error teardown.
+      }
+      if (err) reject(err);
+      else resolve(value);
+    };
+
+    const timer = setTimeout(() => finish(new Error('CDP command timeout')), timeoutMs);
+    ws.addEventListener('error', () => finish(new Error('CDP WebSocket connection error')));
+    ws.addEventListener('close', () => {
+      if (!settled) finish(new Error('CDP WebSocket closed prematurely'));
+    });
+
+    ws.addEventListener('message', (event) => {
+      let msg;
+      try {
+        msg = JSON.parse(typeof event.data === 'string' ? event.data : String(event.data));
+      } catch (_parseErr) {
+        // Ignore non-JSON frames from DevTools endpoint.
+        return;
+      }
+      if (!msg.id || !pending.has(msg.id)) return;
+      const idx = pending.get(msg.id);
+      pending.delete(msg.id);
+      results[idx] = msg;
+      if (pending.size === 0) finish(null, results);
+    });
+
+    ws.addEventListener('open', () => {
+      commands.forEach((cmd, idx) => {
+        const id = nextId++;
+        pending.set(id, idx);
+        ws.send(JSON.stringify({ id, method: cmd.method, params: cmd.params || {} }));
+      });
+    });
+  });
+}
+
+/**
+ * Inject or hot-update a target window/frame based on payload content hash.
+ * Accepts either a `{ payload, hash }` bundle object or a raw payload string (legacy callers).
+ */
+async function ensureTargetInjected(target, payloadOrBundle, registeredHashMap, log) {
+  const payload = typeof payloadOrBundle === 'string' ? payloadOrBundle : payloadOrBundle.payload;
+  const targetHash =
+    typeof payloadOrBundle === 'string' ? 'legacy' : payloadOrBundle.hash || 'legacy';
+
+  const wsUrl = target.webSocketDebuggerUrl;
+  const probe = await runCdpCommands(wsUrl, [
+    {
+      method: 'Runtime.evaluate',
+      params: {
+        expression:
+          '(typeof window !== "undefined" ? (window.__agyI18nPayloadHash || (window.__agyDomTranslatorInitialized ? "legacy" : "")) : "")',
+        returnByValue: true,
+        silent: true
+      }
+    }
+  ]);
+
+  const currentHash = String(probe[0]?.result?.result?.value || '');
+  const prevRegisteredHash =
+    registeredHashMap instanceof Map
+      ? registeredHashMap.get(target.id)
+      : registeredHashMap.has(target.id)
+        ? targetHash
+        : null;
+
+  if (currentHash === targetHash && prevRegisteredHash === targetHash) {
+    return false;
+  }
+
+  const isHotUpdate = Boolean(currentHash && currentHash !== targetHash);
+  const cmds = [];
+  if (prevRegisteredHash !== targetHash) {
+    cmds.push({ method: 'Page.enable' });
+    cmds.push({
+      method: 'Page.addScriptToEvaluateOnNewDocument',
+      params: { source: payload }
+    });
+  }
+  if (currentHash !== targetHash) {
+    cmds.push({
+      method: 'Runtime.evaluate',
+      params: {
+        expression: payload,
+        silent: true
+      }
+    });
+  }
+
+  if (cmds.length > 0) {
+    await runCdpCommands(wsUrl, cmds, 15000);
+    if (registeredHashMap instanceof Map) {
+      registeredHashMap.set(target.id, targetHash);
+    } else {
+      registeredHashMap.add(target.id);
+    }
+    if (log) {
+      const actionLabel = isHotUpdate ? '已热更新词库' : '已注入汉化脚本';
+      log('INFO', `${actionLabel} (${targetHash}) -> [${target.type}] ${target.title || target.url}`);
+    }
+    return true;
+  }
+  return false;
+}
+
+function isPidAlive(pid) {
+  if (!pid || !Number.isInteger(pid) || pid <= 0) return false;
+  try {
+    process.kill(pid, 0);
+    return true;
+  } catch (err) {
+    // EPERM indicates a live process owned by another user; ESRCH indicates dead.
+    return err && err.code === 'EPERM';
+  }
+}
+
+function writeWatcherPid(port) {
+  fs.mkdirSync(USER_CONFIG_DIR, { recursive: true });
+  fs.writeFileSync(PID_FILE, String(process.pid), 'utf8');
+  fs.writeFileSync(PORT_FILE, String(port), 'utf8');
+}
+
+function cleanupWatcherPid() {
+  try {
+    if (fs.existsSync(PID_FILE) && fs.readFileSync(PID_FILE, 'utf8').trim() === String(process.pid)) {
+      fs.unlinkSync(PID_FILE);
+      if (fs.existsSync(PORT_FILE)) fs.unlinkSync(PORT_FILE);
+    }
+  } catch (_err) {
+    // Best-effort PID file cleanup on process exit.
+  }
+}
+
+async function startWatcher(portArg, options = {}) {
+  delete process.env.HTTP_PROXY;
+  delete process.env.http_proxy;
+  delete process.env.HTTPS_PROXY;
+  delete process.env.https_proxy;
+  delete process.env.ALL_PROXY;
+  delete process.env.all_proxy;
+
+  const persistent = options.persistent === true;
+  const { config } = ensureUserConfig();
+  const pluginCfg = (config.plugins && config.plugins['i18n-cdp']) || {};
+  const log = createLogger(config.logFile, 'i18n-cdp-watcher');
+  let port = Number(portArg || readDevToolsActivePort() || pluginCfg.cdpPort || 9222);
+  const pollIntervalMs = Math.max(500, Number(pluginCfg.pollIntervalMs || 1500));
+  const targetFilterOptions = {
+    includeAllPluginIframes: pluginCfg.includeAllPluginIframes === true,
+    pluginIframeAllowlist: pluginCfg.pluginIframeAllowlist
+  };
+  const payloadOptions = {
+    customDictPath: pluginCfg.customDictPath,
+    translateNotifications: pluginCfg.translateNotifications !== false,
+    companionAutoYield: pluginCfg.companionAutoYield !== false
+  };
+
+  let lastFingerprint = getDictFingerprint(pluginCfg.customDictPath);
+  let built = buildInjectionPayload(payloadOptions);
+
+  writeWatcherPid(port);
+  process.on('exit', cleanupWatcherPid);
+  process.on('SIGINT', () => {
+    cleanupWatcherPid();
+    process.exit(0);
+  });
+  process.on('SIGTERM', () => {
+    cleanupWatcherPid();
+    process.exit(0);
+  });
+
+  log(
+    'INFO',
+    `CDP 汉化守护启动 (PID=${process.pid}, port=${port}, persistent=${persistent}, dict=v${built.version}/${built.source}, hash=${built.hash}, entries=${built.entryCount}, notif=${built.translateNotifications}, yield=${built.companionAutoYield})`
+  );
+
+  const registeredHashes = new Map();
+  let everConnected = false;
+  let consecutiveFailures = 0;
+  let tickCount = 0;
+  const maxInitialWaitChecks = Math.ceil(60000 / pollIntervalMs);
+  const maxPostDisconnectChecks = Math.max(5, Math.ceil(8000 / pollIntervalMs));
+
+  const tick = async () => {
+    tickCount++;
+    if (tickCount % 5 === 0) {
+      const nextFp = getDictFingerprint(pluginCfg.customDictPath);
+      if (nextFp !== lastFingerprint) {
+        try {
+          const nextBuilt = buildInjectionPayload(payloadOptions);
+          lastFingerprint = nextFp;
+          if (nextBuilt.hash !== built.hash) {
+            log(
+              'INFO',
+              `检测到磁盘词库变更 (v${built.version}#${built.hash} -> v${nextBuilt.version}#${nextBuilt.hash})，触发运行中窗口热更新`
+            );
+            built = nextBuilt;
+          }
+        } catch (reloadErr) {
+          log('WARN', `重新组装词库失败，保留当前版本继续运行: ${reloadErr.message}`);
+        }
+      }
+    }
+
+    try {
+      const targets = await fetchLocalJson(port, '/json/list', 2000);
+      everConnected = true;
+      consecutiveFailures = 0;
+
+      const activeIds = new Set();
+      for (const target of targets) {
+        activeIds.add(target.id);
+        if (!shouldInjectTarget(target, targetFilterOptions)) continue;
+        try {
+          await ensureTargetInjected(target, built, registeredHashes, log);
+        } catch (_injectErr) {
+          // Target closed or navigated mid-injection; clear registration to retry next tick.
+          registeredHashes.delete(target.id);
+        }
+      }
+
+      for (const id of Array.from(registeredHashes.keys())) {
+        if (!activeIds.has(id)) registeredHashes.delete(id);
+      }
+    } catch (_pollErr) {
+      // CDP port temporarily unreachable (app starting up or shutting down).
+      consecutiveFailures++;
+      if (persistent) {
+        // In persistent LaunchAgent mode, re-read DevToolsActivePort periodically while waiting
+        if (consecutiveFailures % 4 === 0) {
+          const discovered = readDevToolsActivePort();
+          if (discovered && discovered !== port) {
+            port = discovered;
+            writeWatcherPid(port);
+            registeredHashes.clear();
+          }
+        }
+        return;
+      }
+      const limit = everConnected ? maxPostDisconnectChecks : maxInitialWaitChecks;
+      if (consecutiveFailures >= limit) {
+        log(
+          'INFO',
+          everConnected
+            ? '检测到 Antigravity 已关闭，汉化守护进程自动退出。'
+            : `等待 CDP 端口 ${port} 超时，守护进程自动退出。`
+        );
+        cleanupWatcherPid();
+        process.exit(0);
+      }
+    }
+  };
+
+  await tick();
+  setInterval(tick, pollIntervalMs);
+}
+
+if (require.main === module) {
+  const cliArgs = process.argv.slice(2);
+  const persistent = cliArgs.includes('--persistent');
+  const portArg = cliArgs.find((a) => /^\d+$/.test(a));
+  startWatcher(portArg, { persistent }).catch((err) => {
+    try {
+      const { config } = ensureUserConfig();
+      const log = createLogger(config.logFile, 'i18n-cdp-watcher');
+      log('ERROR', `CDP 汉化守护异常退出: ${err.stack || err.message}`);
+    } catch (_logErr) {
+      // Fallback to stderr when journal logger itself is unavailable.
+      console.error(err);
+    }
+    cleanupWatcherPid();
+    process.exit(1);
+  });
+}
+
+module.exports = {
+  PID_FILE,
+  PORT_FILE,
+  DEFAULT_BUILTIN_PLUGIN_PREFIXES,
+  isAllowedPluginIframeUrl,
+  shouldInjectTarget,
+  readDevToolsActivePort,
+  getCandidateCdpPorts,
+  fetchLocalJson,
+  runCdpCommands,
+  ensureTargetInjected,
+  isPidAlive,
+  startWatcher
+};

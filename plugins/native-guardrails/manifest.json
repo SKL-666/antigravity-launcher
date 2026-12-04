@@ -1,0 +1,19 @@
+{
+  "id": "native-guardrails",
+  "name": "原生规则与 PreToolUse 智能审批护栏",
+  "version": "1.0.0",
+  "description": "基于 Antigravity 官方原生扩展点提供零侵入增强：三档防幻觉全局规则托管 (~/.gemini/config/rules) 与 PreToolUse 高危命令安全审批钩子 (~/.gemini/config/hooks.json)",
+  "priority": 50,
+  "required": false,
+  "platforms": ["darwin"],
+  "engines": {
+    "launcher": ">=2.2.0",
+    "node": ">=22.0.0"
+  },
+  "provides": ["nativeGuardrails"],
+  "inject": [],
+  "optionalInject": [],
+  "main": "index.js",
+  "hooks": ["onInit", "onCheck"],
+  "commands": ["rules", "autoguard"]
+}

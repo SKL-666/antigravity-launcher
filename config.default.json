@@ -1,0 +1,50 @@
+{
+  "schemaVersion": 2,
+  "appPath": "/Applications/Antigravity.app",
+  "inheritLoginShellEnv": true,
+  "loginShellTimeoutMs": 4000,
+  "extraArgs": [],
+  "logFile": "~/.config/antigravity-launcher/launcher.jsonl",
+  "pluginDirs": [
+    "~/.config/antigravity-launcher/plugins"
+  ],
+  "plugins": {
+    "proxy": {
+      "enabled": true,
+      "mode": "auto",
+      "fallbackHttp": "http://127.0.0.1:7890",
+      "fallbackHttps": "http://127.0.0.1:7890",
+      "fallbackAll": "socks5://127.0.0.1:7890",
+      "noProxy": "127.0.0.1,localhost,::1,.local",
+      "passChromiumProxyFlag": true
+    },
+    "app-updater": {
+      "enabled": true,
+      "autoCheckOnLaunch": true,
+      "autoUpdateCli": true,
+      "autoDownloadDesktop": true,
+      "autoInstallPendingDesktopOnLaunch": true,
+      "checkIntervalHours": 6,
+      "downloadsDir": "~/.config/antigravity-launcher/downloads"
+    },
+    "i18n-cdp": {
+      "enabled": true,
+      "cdpPort": 9222,
+      "autoUpdateDictOnLaunch": true,
+      "dictCheckIntervalHours": 4,
+      "translateNotifications": true,
+      "companionAutoYield": true,
+      "includeAllPluginIframes": false,
+      "customDictPath": "~/.config/antigravity-launcher/custom-dict.json",
+      "pollIntervalMs": 1500
+    },
+    "autostart": {
+      "enabled": true,
+      "label": "local.antigravity.cn-launcher.watcher",
+      "keepAlive": true
+    },
+    "native-guardrails": {
+      "enabled": true
+    }
+  }
+}

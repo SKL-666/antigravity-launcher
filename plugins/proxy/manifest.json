@@ -1,0 +1,19 @@
+{
+  "id": "proxy",
+  "name": "系统代理自动加载",
+  "version": "2.1.0",
+  "description": "自动读取 macOS 系统代理 (scutil --proxy) 或配置文件回退，提供统一 proxy 服务并注入进程代理环境变量与 Chromium 代理参数",
+  "priority": 10,
+  "required": false,
+  "platforms": ["darwin"],
+  "engines": {
+    "launcher": ">=2.0.0",
+    "node": ">=22.0.0"
+  },
+  "provides": ["proxy"],
+  "inject": [],
+  "optionalInject": [],
+  "main": "index.js",
+  "hooks": ["onInit", "onEnvBuild", "onArgsBuild", "onCheck"],
+  "commands": []
+}

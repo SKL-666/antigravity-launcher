@@ -1,0 +1,19 @@
+{
+  "id": "app-updater",
+  "name": "反重力自动检查与更新",
+  "version": "1.1.0",
+  "description": "自动检查 Antigravity 官方桌面端与 agy CLI 新版本：后台自动更新 CLI、预下载官方签名 DMG，并在下次冷启动前原子安装",
+  "priority": 15,
+  "required": false,
+  "platforms": ["darwin"],
+  "engines": {
+    "launcher": ">=2.0.0",
+    "node": ">=22.0.0"
+  },
+  "provides": [],
+  "inject": [],
+  "optionalInject": ["proxy"],
+  "main": "index.js",
+  "hooks": ["beforeLaunch", "afterLaunch", "onCheck"],
+  "commands": ["update-app"]
+}

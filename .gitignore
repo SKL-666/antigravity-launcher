@@ -1,0 +1,19 @@
+# macOS build artifact (reproducible via `bash bin/build-app.sh`)
+*.app/
+Antigravity 中文启动器.app/
+
+# macOS Finder / editor metadata
+.DS_Store
+._*
+.Spotlight-V100
+.Trashes
+
+# Runtime logs, backups & temp files
+*.log
+*.bak
+*.bak-*
+*.launcher-bak-*
+.env
+.env.*
+!.env.example
+node_modules/
