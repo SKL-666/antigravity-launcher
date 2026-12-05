@@ -8,9 +8,8 @@
 - **一切皆插件 (`plugins/`)**：
   1. **`proxy`**（优先级 `10`）：通过 macOS `scutil --proxy` 自动读取系统代理（HTTP/HTTPS/SOCKS5 及绕过列表），未开启时回退配置文件默认值，自动注入大小写代理环境变量与 Chromium 代理参数。
   2. **`app-updater`**（优先级 `15`）：启动时后台自动检查反重力桌面端与 `agy` CLI 官方最新版本；自动后台升级 `agy` CLI、预下载官方带 Google 代码签名的 `Antigravity.dmg`，并在下次冷启动前自动验签与原子替换 `/Applications/Antigravity.app`。
-  3. **`i18n-cdp`**（优先级 `30`）：通过本机 CDP 调试端口热注入开源社区 [Antigravity-Chinese-Localization](https://github.com/antigravity-cn-community/Antigravity-Chinese-Localization)（MIT 协议）词库与防误翻 DOM 引擎，支持词库热更新、零 DOM 扫描 macOS 原生通知汉化、伴侣自动退让协议（检测到其他整页汉化插件时让出 DOM 翻译仅保留通知汉化）及 `--persistent` 常驻守护模式；默认开启启动后后台自动检查并更新词库。
-  4. **`autostart`**（优先级 `40`）：macOS 原生 `launchd` 登录自启管理（`~/Library/LaunchAgents/local.antigravity.cn-launcher.watcher.plist`），优先锁定稳定 Node 软链（如 `/opt/homebrew/bin/node`）以抵抗 `brew upgrade node`。
-  5. **`native-guardrails`**（优先级 `50`）：基于 Antigravity 官方无侵入扩展点按需管理三档防幻觉全局规则（`~/.gemini/config/rules/antigravity-launcher-guardrails.md`）与 `PreToolUse` 智能审批护栏（隔离写入 `~/.gemini/config/hooks.json` 的 `antigravity-launcher-autoguard` 分组，不改动已有用户规则与其他 Hook 分组）。
+  3. **`i18n-cdp`**（优先级 `30`）：通过本机 CDP 调试端口热注入开源社区 [Antigravity-Chinese-Localization](https://github.com/antigravity-cn-community/Antigravity-Chinese-Localization)（MIT 协议）词库与防误翻 DOM 引擎，支持词库热更新、零 DOM 扫描 macOS 原生通知汉化及伴侣自动退让协议（检测到其他整页汉化插件时让出 DOM 翻译仅保留通知汉化），客户端退出后守护进程自动销毁；默认开启启动后后台自动检查并更新词库。
+  4. **`native-guardrails`**（优先级 `50`）：基于 Antigravity 官方 `~/.gemini/config/hooks.json` 提供 `PreToolUse` 智能审批安全护栏（隔离写入 `antigravity-launcher-autoguard` 分组，不改动已有其他 Hook 分组）。
 
 ## 快速使用
 
@@ -47,15 +46,6 @@ node --no-warnings bin/launcher.js update-app --apply
 
 # 在线更新汉化词库
 node --no-warnings bin/launcher.js update-dict
-
-# macOS LaunchAgent 常驻汉化守护自启管理（按需开启）
-node --no-warnings bin/launcher.js autostart status
-node --no-warnings bin/launcher.js autostart enable
-node --no-warnings bin/launcher.js autostart disable
-
-# Antigravity 官方全局规则档位（0 关闭 / 1 轻度防幻觉 / 2 严格工程校验）
-node --no-warnings bin/launcher.js rules status
-node --no-warnings bin/launcher.js rules set 1
 
 # Antigravity 官方 PreToolUse 智能审批护栏（隔离写入 hooks.json）
 node --no-warnings bin/launcher.js autoguard status

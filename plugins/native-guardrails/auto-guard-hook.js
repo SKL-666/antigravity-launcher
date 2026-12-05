@@ -2,10 +2,13 @@
 'use strict';
 
 /**
- * Antigravity native PreToolUse Smart Approval Hook.
- * Reads JSON payload from stdin `{ toolCall: { name, args } }` and outputs JSON decision:
- *   { decision: "deny" | "force_ask" | "auto_approve", reason: "..." }
- * Returns `{}` when no rule matches so Antigravity falls back to its normal policy.
+ * Antigravity official PreToolUse Smart Approval Hook.
+ * Conforms strictly to Antigravity's `hooks.json` PreToolUse protojson contract:
+ *   - Input (stdin): `{ toolCall: { id, name, args }, ... }`
+ *   - Output (stdout):
+ *       * `{ "decision": "deny" | "force_ask" | "allow", "reason": "..." }` when a rule matches
+ *       * Empty stdout (0 bytes, exit 0) when no rule matches, letting Antigravity use its
+ *         built-in permission policy (same passthrough behavior as `orca-status`).
  */
 
 const COMMAND_TOOLS = new Set(['run_command', 'bash', 'shell', 'execute_command']);
@@ -73,56 +76,81 @@ function extractCommandText(input) {
   return { name, command: String(cmd || ''), targetPath: String(targetPath || '') };
 }
 
+/**
+ * Evaluate a PreToolUse payload and return either an official Antigravity hook decision
+ * `{ decision: 'deny' | 'force_ask' | 'allow', reason: string }` or `null` for passthrough.
+ */
 function evaluateToolCall(input) {
   const { name, command, targetPath } = extractCommandText(input);
   const inspected = command || targetPath;
-  if (!inspected) return {};
+  if (!inspected) return null;
 
   if (COMMAND_TOOLS.has(name) || command) {
     for (const rule of DENY_RULES) {
       if (rule.pattern.test(command)) {
-        return { decision: 'deny', ruleId: rule.id, reason: rule.reason };
+        return { decision: 'deny', reason: rule.reason };
       }
     }
     for (const rule of ASK_RULES) {
       if (rule.pattern.test(command)) {
-        return { decision: 'force_ask', ruleId: rule.id, reason: rule.reason };
+        return { decision: 'force_ask', reason: rule.reason };
       }
     }
-    // Only auto-approve simple single commands without shell chaining operators
+    // Only auto-allow simple single commands without shell chaining operators
     if (!/[;&|`$()<>]/.test(command)) {
       for (const rule of ALLOW_RULES) {
         if (rule.pattern.test(command)) {
-          return { decision: 'auto_approve', ruleId: rule.id, reason: rule.reason };
+          return { decision: 'allow', reason: rule.reason };
         }
       }
     }
   } else if (targetPath) {
     const sensRule = ASK_RULES.find((r) => r.id === 'ask-sensitive-paths');
     if (sensRule && sensRule.pattern.test(targetPath)) {
-      return { decision: 'force_ask', ruleId: sensRule.id, reason: sensRule.reason };
+      return { decision: 'force_ask', reason: sensRule.reason };
     }
   }
 
-  return {};
+  return null;
 }
 
 if (require.main === module) {
   let raw = '';
+  let finished = false;
+
+  const finalize = (parsed) => {
+    if (finished) return;
+    finished = true;
+    const result = evaluateToolCall(parsed);
+    if (result && result.decision) {
+      process.stdout.write(JSON.stringify(result) + '\n');
+    }
+    process.exit(0);
+  };
+
   process.stdin.setEncoding('utf8');
   process.stdin.on('data', (chunk) => {
     raw += chunk;
+    const trimmed = raw.trim();
+    if (!trimmed) return;
+    try {
+      const parsed = JSON.parse(trimmed);
+      finalize(parsed);
+    } catch (_partialErr) {
+      // Wait for remaining stdin chunks if payload spans multiple buffers.
+    }
   });
   process.stdin.on('end', () => {
-    let result = {};
+    if (finished) return;
+    let parsed = {};
     try {
-      const parsed = raw.trim() ? JSON.parse(raw) : {};
-      result = evaluateToolCall(parsed);
-    } catch (_err) {
-      // Unparseable hook stdin; fall back cleanly to default Antigravity policy.
-      result = {};
+      parsed = raw.trim() ? JSON.parse(raw) : {};
+    } catch (_parseErr) {
+      // Unparseable stdin; passthrough cleanly with empty stdout.
+      finished = true;
+      process.exit(0);
     }
-    process.stdout.write(JSON.stringify(result) + '\n');
+    finalize(parsed);
   });
 }
 

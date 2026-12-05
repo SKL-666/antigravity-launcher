@@ -9,9 +9,28 @@ const fs = require('fs');
 const os = require('os');
 const path = require('path');
 const { assertIsolatedWrite } = require('../../kernel/test-guard');
-const { resolveStableNodePath } = require('../autostart/autostart');
 
 const HOOK_GROUP_KEY = 'antigravity-launcher-autoguard';
+const HOOK_TOOL_MATCHER =
+  'run_command|read_file|view_file|write_file|edit_file|write_to_file|replace_file_content|multi_replace_file_content';
+
+/**
+ * Resolve a stable Node.js binary path (e.g. `/opt/homebrew/bin/node`) so `brew upgrade node`
+ * never breaks the hook command written into `~/.gemini/config/hooks.json`.
+ */
+function resolveStableNodePath(explicitNodePath) {
+  if (explicitNodePath) return explicitNodePath;
+  if (process.platform === 'darwin') {
+    for (const candidate of ['/opt/homebrew/bin/node', '/usr/local/bin/node']) {
+      try {
+        if (fs.existsSync(candidate)) return candidate;
+      } catch (_err) {
+        // Ignore inaccessible candidate and continue checking.
+      }
+    }
+  }
+  return process.execPath;
+}
 
 function resolveHooksJsonPath(options = {}) {
   if (options.hooksPath) return path.resolve(options.hooksPath);
@@ -36,7 +55,7 @@ function buildHookEntry(options = {}) {
   return {
     PreToolUse: [
       {
-        matcher: '*',
+        matcher: HOOK_TOOL_MATCHER,
         hooks: [
           {
             type: 'command',

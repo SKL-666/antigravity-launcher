@@ -284,7 +284,7 @@ function cleanupWatcherPid() {
   }
 }
 
-async function startWatcher(portArg, options = {}) {
+async function startWatcher(portArg) {
   delete process.env.HTTP_PROXY;
   delete process.env.http_proxy;
   delete process.env.HTTPS_PROXY;
@@ -292,11 +292,10 @@ async function startWatcher(portArg, options = {}) {
   delete process.env.ALL_PROXY;
   delete process.env.all_proxy;
 
-  const persistent = options.persistent === true;
   const { config } = ensureUserConfig();
   const pluginCfg = (config.plugins && config.plugins['i18n-cdp']) || {};
   const log = createLogger(config.logFile, 'i18n-cdp-watcher');
-  let port = Number(portArg || readDevToolsActivePort() || pluginCfg.cdpPort || 9222);
+  const port = Number(portArg || readDevToolsActivePort() || pluginCfg.cdpPort || 9222);
   const pollIntervalMs = Math.max(500, Number(pluginCfg.pollIntervalMs || 1500));
   const targetFilterOptions = {
     includeAllPluginIframes: pluginCfg.includeAllPluginIframes === true,
@@ -324,7 +323,7 @@ async function startWatcher(portArg, options = {}) {
 
   log(
     'INFO',
-    `CDP 汉化守护启动 (PID=${process.pid}, port=${port}, persistent=${persistent}, dict=v${built.version}/${built.source}, hash=${built.hash}, entries=${built.entryCount}, notif=${built.translateNotifications}, yield=${built.companionAutoYield})`
+    `CDP 汉化守护启动 (PID=${process.pid}, port=${port}, dict=v${built.version}/${built.source}, hash=${built.hash}, entries=${built.entryCount}, notif=${built.translateNotifications}, yield=${built.companionAutoYield})`
   );
 
   const registeredHashes = new Map();
@@ -378,18 +377,6 @@ async function startWatcher(portArg, options = {}) {
     } catch (_pollErr) {
       // CDP port temporarily unreachable (app starting up or shutting down).
       consecutiveFailures++;
-      if (persistent) {
-        // In persistent LaunchAgent mode, re-read DevToolsActivePort periodically while waiting
-        if (consecutiveFailures % 4 === 0) {
-          const discovered = readDevToolsActivePort();
-          if (discovered && discovered !== port) {
-            port = discovered;
-            writeWatcherPid(port);
-            registeredHashes.clear();
-          }
-        }
-        return;
-      }
       const limit = everConnected ? maxPostDisconnectChecks : maxInitialWaitChecks;
       if (consecutiveFailures >= limit) {
         log(
@@ -409,10 +396,7 @@ async function startWatcher(portArg, options = {}) {
 }
 
 if (require.main === module) {
-  const cliArgs = process.argv.slice(2);
-  const persistent = cliArgs.includes('--persistent');
-  const portArg = cliArgs.find((a) => /^\d+$/.test(a));
-  startWatcher(portArg, { persistent }).catch((err) => {
+  startWatcher(process.argv[2]).catch((err) => {
     try {
       const { config } = ensureUserConfig();
       const log = createLogger(config.logFile, 'i18n-cdp-watcher');

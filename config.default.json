@@ -38,11 +38,6 @@
       "customDictPath": "~/.config/antigravity-launcher/custom-dict.json",
       "pollIntervalMs": 1500
     },
-    "autostart": {
-      "enabled": true,
-      "label": "local.antigravity.cn-launcher.watcher",
-      "keepAlive": true
-    },
     "native-guardrails": {
       "enabled": true
     }

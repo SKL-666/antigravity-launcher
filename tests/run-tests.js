@@ -3,6 +3,7 @@
 process.env.AGY_LAUNCHER_TEST_MODE = '1';
 
 const assert = require('assert');
+const { execFileSync } = require('child_process');
 const crypto = require('crypto');
 const fs = require('fs');
 const http = require('http');
@@ -52,17 +53,6 @@ const {
   assertIsolatedWrite,
   shouldBlockLiveCdpInTest
 } = require('../kernel/test-guard');
-const {
-  resolveStableNodePath,
-  buildLaunchAgentPlist,
-  getAutostartStatus,
-  enableAutostart,
-  disableAutostart
-} = require('../plugins/autostart/autostart');
-const {
-  inspectManagedRule,
-  setManagedRuleTier
-} = require('../plugins/native-guardrails/rules');
 const { evaluateToolCall } = require('../plugins/native-guardrails/auto-guard-hook');
 const {
   HOOK_GROUP_KEY,
@@ -509,9 +499,11 @@ function createMockCdpServer(initialHash = '') {
       const kernel = new LauncherKernel({ configPath, logger: () => {} });
       assert.deepStrictEqual(
         kernel.plugins.map((p) => p.meta.id).sort(),
-        ['app-updater', 'autostart', 'i18n-cdp', 'native-guardrails', 'proxy']
+        ['app-updater', 'i18n-cdp', 'native-guardrails', 'proxy']
       );
       await assert.rejects(() => kernel.runCommand('sync', ['--apply']), /未找到处理命令 "sync"/);
+      await assert.rejects(() => kernel.runCommand('autostart', ['status']), /未找到处理命令 "autostart"/);
+      await assert.rejects(() => kernel.runCommand('rules', ['status']), /未找到处理命令 "rules"/);
       await kernel.dispose();
     } finally {
       fs.rmSync(tmp, { recursive: true, force: true });
@@ -536,9 +528,9 @@ function createMockCdpServer(initialHash = '') {
 
   await test('v2.3 测试隔离护栏：拦截非临时目录写入与真实用户 CDP 探测', () => {
     assert.strictEqual(isTestMode(), true);
-    const fakeRealPlist = path.join(os.homedir(), 'Library', 'LaunchAgents', 'test-should-block.plist');
-    assert.strictEqual(isIsolatedTestPath(fakeRealPlist), false);
-    assert.throws(() => assertIsolatedWrite(fakeRealPlist, 'LaunchAgent'), /测试模式安全拦截/);
+    const fakeRealHooks = path.join(os.homedir(), '.gemini', 'config', 'hooks.json');
+    assert.strictEqual(isIsolatedTestPath(fakeRealHooks), false);
+    assert.throws(() => assertIsolatedWrite(fakeRealHooks, 'hooks.json'), /测试模式安全拦截/);
 
     const tmpFile = path.join(os.tmpdir(), 'agy-isolated-ok.json');
     assert.strictEqual(isIsolatedTestPath(tmpFile), true);
@@ -547,43 +539,6 @@ function createMockCdpServer(initialHash = '') {
     assert.strictEqual(shouldBlockLiveCdpInTest({ preferredPort: 9222 }), true);
     assert.deepStrictEqual(getCandidateCdpPorts({ preferredPort: 9222 }), []);
     assert.deepStrictEqual(getCandidateCdpPorts({ preferredPort: 9222, explicitTestPort: 9444 }), [9444, 9222]);
-  });
-
-  await test('v2.3 macOS launchd 自启插件：稳定 Node 路径、plist 生成与隔离启停生命周期', () => {
-    const tmpHome = fs.mkdtempSync(path.join(os.tmpdir(), 'agy-autostart-test-'));
-    try {
-      const nodeBin = resolveStableNodePath();
-      if (process.platform === 'darwin' && fs.existsSync('/opt/homebrew/bin/node')) {
-        assert.strictEqual(nodeBin, '/opt/homebrew/bin/node');
-      }
-
-      const plist = buildLaunchAgentPlist({
-        homeDir: tmpHome,
-        nodePath: '/opt/homebrew/bin/node',
-        watcherScript: '/tmp/watcher & test.js',
-        cdpPort: 9222
-      });
-      assert.ok(plist.includes('<string>--persistent</string>'));
-      assert.ok(plist.includes('<string>/tmp/watcher &amp; test.js</string>'));
-      assert.ok(plist.includes('<key>ThrottleInterval</key>'));
-
-      assert.strictEqual(getAutostartStatus({ homeDir: tmpHome }).enabled, false);
-
-      const enabled = enableAutostart({ homeDir: tmpHome, skipLaunchctl: true, cdpPort: 9222 });
-      assert.strictEqual(enabled.enabled, true);
-      assert.ok(fs.existsSync(enabled.plistPath));
-
-      const status = getAutostartStatus({ homeDir: tmpHome });
-      assert.strictEqual(status.enabled, true);
-      assert.ok(status.programArguments.includes('--persistent'));
-
-      const disabled = disableAutostart({ homeDir: tmpHome, skipLaunchctl: true });
-      assert.strictEqual(disabled.enabled, false);
-      assert.strictEqual(disabled.removed, true);
-      assert.strictEqual(fs.existsSync(enabled.plistPath), false);
-    } finally {
-      fs.rmSync(tmpHome, { recursive: true, force: true });
-    }
   });
 
   await test('v2.3 伴侣退让协议：检测到外部汉化插件时让出整页 DOM 翻译但保留通知汉化', () => {
@@ -617,38 +572,14 @@ function createMockCdpServer(initialHash = '') {
     assert.strictEqual(receivedNotifications[0].body, '智能体正在等待您的输入。');
   });
 
-  await test('v2.3 原生无侵入护栏插件：三档全局规则防误覆与 PreToolUse 智能审批及 hooks.json 隔离合并', () => {
+  await test('v2.3 原生无侵入护栏插件：PreToolUse 智能审批及 hooks.json 隔离合并', () => {
     const tmpHome = fs.mkdtempSync(path.join(os.tmpdir(), 'agy-guardrails-test-'));
     try {
-      // 1. Managed global rules preserve user-authored rules and block silent overwrite of custom edits
-      const rulesDir = path.join(tmpHome, '.gemini', 'config', 'rules');
-      fs.mkdirSync(rulesDir, { recursive: true });
-      const userRulePath = path.join(rulesDir, 'user-custom.md');
-      fs.writeFileSync(userRulePath, '# User rule\n', 'utf8');
+      // 1. PreToolUse decision matrix (strict official hooks.md contract: deny | force_ask | allow | null)
+      const denyRes = evaluateToolCall({ toolCall: { name: 'run_command', args: { CommandLine: 'rm -rf /' } } });
+      assert.strictEqual(denyRes.decision, 'deny');
+      assert.deepStrictEqual(Object.keys(denyRes).sort(), ['decision', 'reason']);
 
-      assert.strictEqual(inspectManagedRule({ homeDir: tmpHome }).tier, 0);
-      setManagedRuleTier(1, { homeDir: tmpHome });
-      let ruleInfo = inspectManagedRule({ homeDir: tmpHome });
-      assert.strictEqual(ruleInfo.tier, 1);
-      assert.strictEqual(ruleInfo.customModified, false);
-      assert.deepStrictEqual(ruleInfo.preservedUserRules, ['user-custom.md']);
-
-      setManagedRuleTier(2, { homeDir: tmpHome });
-      assert.strictEqual(inspectManagedRule({ homeDir: tmpHome }).tier, 2);
-
-      // Simulate user hand-editing the managed file
-      fs.appendFileSync(ruleInfo.filePath, '\n- My custom note\n', 'utf8');
-      assert.strictEqual(inspectManagedRule({ homeDir: tmpHome }).customModified, true);
-      assert.throws(() => setManagedRuleTier(0, { homeDir: tmpHome }), /已被手动修改/);
-      setManagedRuleTier(0, { homeDir: tmpHome, force: true });
-      assert.strictEqual(inspectManagedRule({ homeDir: tmpHome }).exists, false);
-      assert.strictEqual(fs.existsSync(userRulePath), true);
-
-      // 2. PreToolUse decision matrix
-      assert.strictEqual(
-        evaluateToolCall({ toolCall: { name: 'run_command', args: { CommandLine: 'rm -rf /' } } }).decision,
-        'deny'
-      );
       assert.strictEqual(
         evaluateToolCall({ toolCall: { name: 'run_command', args: { CommandLine: 'mkfs.ext4 /dev/disk2' } } }).decision,
         'deny'
@@ -667,20 +598,40 @@ function createMockCdpServer(initialHash = '') {
       );
       assert.strictEqual(
         evaluateToolCall({ toolCall: { name: 'run_command', args: { CommandLine: 'git status' } } }).decision,
-        'auto_approve'
+        'allow'
       );
       assert.strictEqual(
         evaluateToolCall({ toolCall: { name: 'run_command', args: { CommandLine: 'npm test' } } }).decision,
-        'auto_approve'
+        'allow'
       );
-      // Chained commands must NOT be auto-approved
-      assert.deepStrictEqual(
+      // Chained commands and normal file reads must passthrough (null -> empty stdout)
+      assert.strictEqual(
         evaluateToolCall({ toolCall: { name: 'run_command', args: { CommandLine: 'git status && rm foo' } } }),
-        {}
+        null
+      );
+      assert.strictEqual(
+        evaluateToolCall({ toolCall: { name: 'read_file', args: { Path: '/tmp/readme.md' } } }),
+        null
       );
 
-      // 3. Isolated hooks.json merge preserving existing groups (e.g., orca-status)
+      // Verify CLI stdin/stdout protocol: empty stdout on passthrough, valid JSON on decision
+      const hookBin = path.resolve(__dirname, '../plugins/native-guardrails/auto-guard-hook.js');
+      const passOut = execFileSync(process.execPath, ['--no-warnings', hookBin], {
+        input: JSON.stringify({ toolCall: { name: 'read_file', args: { Path: '/tmp/readme.md' } } }),
+        encoding: 'utf8'
+      });
+      assert.strictEqual(passOut, '');
+      const allowOut = JSON.parse(
+        execFileSync(process.execPath, ['--no-warnings', hookBin], {
+          input: JSON.stringify({ toolCall: { name: 'run_command', args: { CommandLine: 'git status' } } }),
+          encoding: 'utf8'
+        })
+      );
+      assert.strictEqual(allowOut.decision, 'allow');
+
+      // 2. Isolated hooks.json merge preserving existing groups (e.g., orca-status)
       const hooksPath = path.join(tmpHome, '.gemini', 'config', 'hooks.json');
+      fs.mkdirSync(path.dirname(hooksPath), { recursive: true });
       const existingHooks = {
         'orca-status': {
           PreToolUse: [{ matcher: '*', hooks: [{ type: 'command', command: 'echo orca', timeout: 10 }] }]
