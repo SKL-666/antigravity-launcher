@@ -59,3 +59,7 @@ node --no-warnings tests/run-gates.js && node --no-warnings tests/run-tests.js
 ## 扩展自定义插件
 
 把新插件文件夹放入 `~/.config/antigravity-launcher/plugins/<your-plugin>/`（包含 `manifest.json` 和 `index.js`），下次启动自动发现加载，无需改动内核代码。
+
+## 参考项目与开源致谢
+
+本项目借鉴或复用的开源仓库、版本与设计取舍统一存档在 [REFERENCES.md](./REFERENCES.md)。
