@@ -1,0 +1,19 @@
+{
+  "id": "context-meter",
+  "name": "上下文用量看板与多账号切换",
+  "version": "0.9.5",
+  "description": "通过本机 CDP 与回环桥接挂载上下文查看器、模型配额圆环、Token 热力图与多账号切换面板（宿主汉化交由 i18n-cdp 统一管理）",
+  "priority": 40,
+  "required": false,
+  "platforms": ["darwin"],
+  "engines": {
+    "launcher": ">=2.3.0",
+    "node": ">=22.4.0"
+  },
+  "provides": ["contextMeter"],
+  "inject": [],
+  "optionalInject": ["proxy", "i18nCdp"],
+  "main": "index.js",
+  "hooks": ["onInit", "onAlreadyRunning", "onArgsBuild", "afterLaunch", "onCheck", "onCommand"],
+  "commands": ["meter"]
+}

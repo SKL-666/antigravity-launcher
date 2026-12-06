@@ -9,7 +9,8 @@
   1. **`proxy`**（优先级 `10`）：通过 macOS `scutil --proxy` 自动读取系统代理（HTTP/HTTPS/SOCKS5 及绕过列表），未开启时回退配置文件默认值，自动注入大小写代理环境变量与 Chromium 代理参数。
   2. **`app-updater`**（优先级 `15`）：启动时通过官方结构化 JSON 清单后台自动检查并升级 `agy` CLI；桌面端默认交由官方内置 `Squirrel.Mac` 完成签名增量自更新（手动执行 `update-app --apply` 时仍支持下载官方 DMG 验签替换）。
   3. **`i18n-cdp`**（优先级 `30`）：通过本机 CDP 调试端口热注入开源社区 [Antigravity-Chinese-Localization](https://github.com/antigravity-cn-community/Antigravity-Chinese-Localization)（MIT 协议）词库与防误翻 DOM 引擎，支持词库热更新、零 DOM 扫描 macOS 原生通知汉化、伴侣自动退让协议，以及客户端内部更新/自重启后的单次免弹窗自动重挂，正常关闭客户端后守护进程自动销毁。
-  4. **`native-guardrails`**（优先级 `50`）：基于 Antigravity 官方 `~/.gemini/config/hooks.json` 提供 `PreToolUse` 智能审批安全护栏（隔离写入 `antigravity-launcher-autoguard` 分组，不改动已有其他 Hook 分组）。
+  4. **`context-meter`**（优先级 `40`）：复用 `i18n-cdp` 调试端口与系统代理，免改盘挂载精简版上下文查看器、模型 5H/7D 剩余配额圆环、Token 热力图与多账号 OAuth 切换池（已物理移除其自带宿主汉化、通知汉化、常驻自启与旧护栏，客户端退出后本地桥接进程自动销毁）。
+  5. **`native-guardrails`**（优先级 `50`）：基于 Antigravity 官方 `~/.gemini/config/hooks.json` 提供 `PreToolUse` 智能审批安全护栏（隔离写入 `antigravity-launcher-autoguard` 分组，不改动已有其他 Hook 分组）。
 
 ## 快速使用
 
@@ -46,6 +47,11 @@ node --no-warnings bin/launcher.js update-app --apply
 
 # 在线更新汉化词库
 node --no-warnings bin/launcher.js update-dict
+
+# 查看/手动挂载/停止上下文用量看板与多账号池伴侣
+node --no-warnings bin/launcher.js meter status
+node --no-warnings bin/launcher.js meter attach
+node --no-warnings bin/launcher.js meter stop
 
 # Antigravity 官方 PreToolUse 智能审批护栏（隔离写入 hooks.json）
 node --no-warnings bin/launcher.js autoguard status

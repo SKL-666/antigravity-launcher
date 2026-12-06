@@ -43,7 +43,9 @@
   - 基于内容哈希的词库热更新（免重启窗口）与伴侣自动退让协议（检测到外部整页汉化插件时让出 DOM 翻译仅保留通知汉化）：`plugins/i18n-cdp/payload.js`
   - 测试模式隔离护栏（禁止写入非临时路径与探测真实用户 CDP）：`kernel/test-guard.js`
   - 官方 `~/.gemini/config/hooks.json` `PreToolUse` 安全审批护栏思路（并已按 Antigravity 官方 `hooks.md` 协议重写，严格使用 `"allow" | "deny" | "force_ask"` 与空 stdout 放行）：`plugins/native-guardrails/`
-- **已评估后裁剪/未保留的部分**：
-  - **macOS `launchd` 开机常驻自启**：日常直接通过 `Antigravity 中文启动器.app` 随开随启、退出即销毁，常驻后台收益低且多占进程，已在 `95d9d09` 移除。
-  - **三档托管防幻觉全局规则**：与个人已有全局规则重叠，已在 `95d9d09` 移除。
-  - **上下文/Token 面板 UI 与本地 HTTP 仪表盘**：超出轻量启动器边界，保持零外部依赖与低维护面，未引入。
+  - 上下文查看器、模型配额圆环、Token 热力图与多账号 OAuth 切换池核心运行时（MIT，已剔除宿主/通知汉化并作为内置插件统一托管）：`vendor/context-meter/`、`plugins/context-meter/`
+- **已评估后物理剔除的部分**：
+  - **内置宿主界面汉化与 macOS 通知汉化（`i18n/`、`live-i18n.js`、`macos-notification-i18n.js`）**：版本滞后于 `i18n-cdp` 自动追更的最新词库且存在双重包裹风险，已物理删除，统一由 `plugins/i18n-cdp/` 负责。
+  - **macOS `launchd` 开机常驻自启（`autostart.js`、`host-guard.js`）**：日常直接通过 `Antigravity 中文启动器.app` 随开随启、退出即销毁，常驻后台收益低且多占进程，已移除。
+  - **三档托管防幻觉全局规则（`global-rules.js`）**：与个人已有全局规则重叠，已移除。
+  - **旧版非标 `PreToolUse` AutoGuard（`meter-autoguard.js`、`autoguard/`）**：统一由符合官方协议的 `plugins/native-guardrails/` 接管，已移除。

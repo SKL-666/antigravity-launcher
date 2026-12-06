@@ -512,7 +512,7 @@ function createMockCdpServer(initialHash = '') {
       const kernel = new LauncherKernel({ configPath, logger: () => {} });
       assert.deepStrictEqual(
         kernel.plugins.map((p) => p.meta.id).sort(),
-        ['app-updater', 'i18n-cdp', 'native-guardrails', 'proxy']
+        ['app-updater', 'context-meter', 'i18n-cdp', 'native-guardrails', 'proxy']
       );
       await assert.rejects(() => kernel.runCommand('sync', ['--apply']), /未找到处理命令 "sync"/);
       await assert.rejects(() => kernel.runCommand('autostart', ['status']), /未找到处理命令 "autostart"/);
@@ -894,6 +894,92 @@ function createMockCdpServer(initialHash = '') {
       opts
     );
     assert.deepStrictEqual(normalQuit, { action: 'exit-closed' });
+  });
+
+  await test('context-meter 内置插件：vendor 零汉化/零自启物理隔离、复用 i18nCdp 端口与代理透传', async () => {
+    const vendorDir = path.resolve(__dirname, '../vendor/context-meter');
+    const forbidden = [
+      'i18n',
+      'live-i18n.js',
+      'macos-notification-i18n.js',
+      'autostart.js',
+      'global-rules.js',
+      'host-guard.js',
+      'meter-autoguard.js',
+      'autoguard',
+      'macos-setup',
+      'assets'
+    ];
+    for (const rel of forbidden) {
+      assert.strictEqual(
+        fs.existsSync(path.join(vendorDir, rel)),
+        false,
+        `vendor/context-meter 不应残留已剔除模块: ${rel}`
+      );
+    }
+
+    const { buildMeterRunnerEnv, VENDOR_METER_DIR } = require('../plugins/context-meter/index');
+    const { sanitizeModulesState } = require('../plugins/context-meter/meter-runner');
+    assert.strictEqual(VENDOR_METER_DIR, vendorDir);
+    assert.throws(
+      () => sanitizeModulesState(path.join(os.homedir(), 'Library', 'Application Support', 'AntigravityContextMeter')),
+      /测试模式安全拦截/
+    );
+    const runnerEnv = buildMeterRunnerEnv(
+      { PATH: '/usr/bin', ANTIGRAVITY_AGENT: '1' },
+      { env: { HTTP_PROXY: 'http://127.0.0.1:17890', HTTPS_PROXY: 'http://127.0.0.1:17890' } },
+      9222
+    );
+    assert.strictEqual(runnerEnv.HTTP_PROXY, 'http://127.0.0.1:17890');
+    assert.strictEqual(runnerEnv.AG_LIVE_CDP_PORT, '9222');
+    assert.strictEqual(runnerEnv.ANTIGRAVITY_AGENT, undefined);
+
+    const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'agy-ctx-meter-plug-'));
+    try {
+      // Case A: When i18n-cdp is enabled, context-meter reuses port 9222 without duplicating --remote-debugging-port
+      const cfgBoth = path.join(tmp, 'cfg-both.json');
+      fs.writeFileSync(
+        cfgBoth,
+        JSON.stringify({
+          schemaVersion: 2,
+          logFile: path.join(tmp, 'both.jsonl'),
+          plugins: {
+            'i18n-cdp': { enabled: true, cdpPort: 9331 },
+            'context-meter': { enabled: true, stateDir: path.join(tmp, 'meter-state') }
+          }
+        })
+      );
+      const kBoth = new LauncherKernel({ configPath: cfgBoth });
+      const repBoth = await kBoth.runCheck();
+      const debugFlagsBoth = repBoth.computedArgs.filter((a) => a.startsWith('--remote-debugging-port='));
+      assert.deepStrictEqual(debugFlagsBoth, ['--remote-debugging-port=9331']);
+      const cmReport = repBoth.plugins.find((p) => p.id === 'context-meter');
+      assert.ok(cmReport && cmReport.enabled === true && cmReport.error === null);
+      assert.strictEqual(cmReport.details.vendorVersion, '0.9.5');
+      assert.strictEqual(cmReport.details.hostI18nStripped, true);
+      assert.strictEqual(cmReport.details.cdpPort, 9331);
+      await kBoth.dispose();
+
+      // Case B: When i18n-cdp is disabled, context-meter independently allocates --remote-debugging-port
+      const cfgSolo = path.join(tmp, 'cfg-solo.json');
+      fs.writeFileSync(
+        cfgSolo,
+        JSON.stringify({
+          schemaVersion: 2,
+          logFile: path.join(tmp, 'solo.jsonl'),
+          plugins: {
+            'i18n-cdp': { enabled: false },
+            'context-meter': { enabled: true, cdpPort: 9442, stateDir: path.join(tmp, 'meter-state-solo') }
+          }
+        })
+      );
+      const kSolo = new LauncherKernel({ configPath: cfgSolo });
+      const repSolo = await kSolo.runCheck();
+      assert.ok(repSolo.computedArgs.includes('--remote-debugging-port=9442'));
+      await kSolo.dispose();
+    } finally {
+      fs.rmSync(tmp, { recursive: true, force: true });
+    }
   });
 
   console.log(`\n共通过 ${passed} 项测试。`);
