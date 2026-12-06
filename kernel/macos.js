@@ -56,6 +56,86 @@ function isAntigravityRunning(appPath) {
   }
 }
 
+function inspectAntigravityProcess(appPath, psOutput = null) {
+  const execPath = path.join(appPath, 'Contents', 'MacOS', 'Antigravity');
+  let raw = psOutput;
+  if (typeof raw !== 'string') {
+    try {
+      raw = execFileSync('/bin/ps', ['-axo', 'pid=,args='], { encoding: 'utf8', timeout: 3000 });
+    } catch (_err) {
+      // ps invocation failed; report process as not running.
+      return { running: false, pid: null, hasRemoteDebuggingPort: false, remoteDebuggingPort: null };
+    }
+  }
+
+  for (const line of String(raw).split(/\r?\n/)) {
+    const m = line.match(/^\s*(\d+)\s+(.*)$/);
+    if (!m) continue;
+    const pid = parseInt(m[1], 10);
+    const cmdline = m[2].trim();
+    if (!cmdline.startsWith(execPath)) continue;
+    const nextChar = cmdline.charAt(execPath.length);
+    if (nextChar !== '' && !/\s/.test(nextChar)) continue;
+    if (cmdline.includes('--type=')) continue;
+
+    const portMatch = cmdline.match(/--remote-debugging-port(?:=|\s+)(\d+)/);
+    const port = portMatch ? parseInt(portMatch[1], 10) : null;
+    return {
+      running: true,
+      pid: Number.isInteger(pid) ? pid : null,
+      hasRemoteDebuggingPort: Number.isInteger(port) && port > 0,
+      remoteDebuggingPort: Number.isInteger(port) && port > 0 ? port : null
+    };
+  }
+
+  return { running: false, pid: null, hasRemoteDebuggingPort: false, remoteDebuggingPort: null };
+}
+
+function isShipItRunning(psOutput = null) {
+  let raw = psOutput;
+  if (typeof raw !== 'string') {
+    try {
+      raw = execFileSync('/bin/ps', ['-axo', 'comm='], { encoding: 'utf8', timeout: 3000 });
+    } catch (_err) {
+      // ps invocation failed; assume ShipIt is not active.
+      return false;
+    }
+  }
+  return String(raw)
+    .split(/\r?\n/)
+    .some((line) => {
+      const trimmed = line.trim();
+      return trimmed === 'ShipIt' || trimmed.endsWith('/ShipIt');
+    });
+}
+
+function buildLaunchServicesOpenArgs(appPath, args = [], envObj = {}) {
+  const openArgs = ['-a', appPath];
+  const validNameRe = /^[A-Za-z_][A-Za-z0-9_]*$/;
+
+  if (envObj && typeof envObj === 'object') {
+    const keys = Object.keys(envObj).sort();
+    for (const key of keys) {
+      if (!validNameRe.test(key)) continue;
+      const val = envObj[key];
+      if (typeof val !== 'string') continue;
+      if (val.includes('\0') || val.includes('\n') || val.includes('\r')) continue;
+      openArgs.push('--env', `${key}=${val}`);
+    }
+  }
+
+  if (Array.isArray(args) && args.length > 0) {
+    openArgs.push('--args', ...args.map((a) => String(a)));
+  }
+
+  return openArgs;
+}
+
+function launchAppViaLaunchServices(appPath, args = [], envObj = {}, execFn = execFileSync) {
+  const openArgs = buildLaunchServicesOpenArgs(appPath, args, envObj);
+  execFn('/usr/bin/open', openArgs, { stdio: 'ignore', timeout: 10000 });
+}
+
 function activateApp(appPath) {
   try {
     execFileSync('/usr/bin/open', ['-a', appPath], { timeout: 5000 });
@@ -106,6 +186,10 @@ module.exports = {
   showMacNotification,
   compareVersions,
   isAntigravityRunning,
+  inspectAntigravityProcess,
+  isShipItRunning,
+  buildLaunchServicesOpenArgs,
+  launchAppViaLaunchServices,
   activateApp,
   quitAntigravityGracefully,
   isPortFree,

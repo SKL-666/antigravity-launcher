@@ -128,6 +128,9 @@ exec "$NODE_BIN" --no-warnings "$RESOURCES_DIR/bin/launcher.js" "$@"
 EXEC
 
 chmod +x "$MACOS_DIR/AntigravityLauncher"
+if [ -x "/usr/bin/codesign" ]; then
+  /usr/bin/codesign --force --deep --sign - --identifier "local.antigravity.cn-launcher" "$APP_DIR" >/dev/null 2>&1 || true
+fi
 touch "$APP_DIR"
 
 echo "✅ 已构建: $APP_DIR"

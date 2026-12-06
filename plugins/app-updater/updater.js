@@ -8,7 +8,10 @@ const { USER_CONFIG_DIR, expandHome } = require('../../kernel/config');
 const { compareVersions } = require('../../kernel/macos');
 
 const STATE_FILE = path.join(USER_CONFIG_DIR, 'state', 'app-update-state.json');
+const CLI_MANIFEST_BASE_URL =
+  'https://antigravity-cli-auto-updater-974169037036.us-central1.run.app/manifests';
 const GETTING_STARTED_URL = 'https://antigravity.google/docs/getting-started.md';
+const DOWNLOAD_PAGE_URL = 'https://antigravity.google/download';
 const CHANGELOG_URL = 'https://antigravity.google/docs/changelog.md';
 
 function readUpdateState() {
@@ -76,15 +79,50 @@ function fetchText(url, proxyUrl, timeoutSec = 12) {
   return execFileSync('/usr/bin/curl', args, { encoding: 'utf8', stdio: ['ignore', 'pipe', 'pipe'] });
 }
 
+function getCliManifestPlatform(platform = process.platform, arch = process.arch) {
+  const osPart = platform === 'darwin' ? 'darwin' : platform === 'linux' ? 'linux' : platform;
+  const archPart = arch === 'arm64' ? 'arm64' : arch === 'x64' ? 'amd64' : arch;
+  return `${osPart}_${archPart}`;
+}
+
+function parseCliManifestJson(rawJson) {
+  if (!rawJson || typeof rawJson !== 'string') return null;
+  try {
+    const parsed = JSON.parse(rawJson);
+    const ver = parsed && typeof parsed.version === 'string' ? parsed.version.trim().replace(/^v/i, '') : '';
+    if (!/^\d+\.\d+\.\d+/.test(ver)) return null;
+    return {
+      version: ver,
+      url: typeof parsed.url === 'string' ? parsed.url : null,
+      sha512: typeof parsed.sha512 === 'string' ? parsed.sha512 : null
+    };
+  } catch (_err) {
+    // Malformed manifest JSON; caller falls back to secondary source.
+    return null;
+  }
+}
+
 function parseDesktopDmgFromMarkdown(mdText, arch = process.arch) {
-  const targetArch = arch === 'arm64' ? 'darwin-arm' : 'darwin-x64';
-  const re = new RegExp(
-    `https://storage\\.googleapis\\.com/antigravity-public/antigravity-hub/(\\d+\\.\\d+\\.\\d+)[^\\s)"']*/${targetArch}/Antigravity\\.dmg`,
-    'i'
-  );
-  const m = String(mdText || '').match(re);
-  if (!m) return { remoteVersion: null, dmgUrl: null };
-  return { remoteVersion: m[1], dmgUrl: m[0] };
+  const text = String(mdText || '');
+  const isArm = arch === 'arm64';
+  const archTokens = isArm
+    ? ['darwin-arm64', 'darwin_arm64', 'darwin-arm', 'macos-arm64', 'arm64']
+    : ['darwin-x64', 'darwin_amd64', 'darwin-amd64', 'macos-x64', 'x64'];
+
+  const urlRegex = /https:\/\/[^\s)"'<>]+\.dmg/gi;
+  const candidates = text.match(urlRegex) || [];
+
+  for (const url of candidates) {
+    const lower = url.toLowerCase();
+    const matchesArch = archTokens.some((tok) => lower.includes(tok));
+    if (!matchesArch) continue;
+    const verMatch = url.match(/\/v?(\d+\.\d+\.\d+)(?:[-/]|$)/i) || url.match(/(\d+\.\d+\.\d+)/);
+    if (verMatch) {
+      return { remoteVersion: verMatch[1], dmgUrl: url };
+    }
+  }
+
+  return { remoteVersion: null, dmgUrl: null };
 }
 
 function parseCliVersionFromChangelog(mdText) {
@@ -105,15 +143,42 @@ function checkAppUpdates({ appPath, downloadsDir, proxyInfo }) {
   const agyPath = findAgyCliPath();
   const localCliVersion = getLocalCliVersion(agyPath);
 
-  const gettingStartedMd = fetchText(GETTING_STARTED_URL, proxyUrl, 12);
-  const desktopRemote = parseDesktopDmgFromMarkdown(gettingStartedMd);
+  let desktopRemote = { remoteVersion: null, dmgUrl: null };
+  for (const docUrl of [GETTING_STARTED_URL, DOWNLOAD_PAGE_URL]) {
+    try {
+      const pageText = fetchText(docUrl, proxyUrl, 10);
+      const parsed = parseDesktopDmgFromMarkdown(pageText);
+      if (parsed.remoteVersion && parsed.dmgUrl) {
+        desktopRemote = parsed;
+        break;
+      }
+    } catch (_docErr) {
+      // Documentation endpoint unreachable or restructured; try fallback or degrade gracefully.
+    }
+  }
 
   let remoteCliVersion = null;
+  let cliSource = null;
   try {
-    const changelogMd = fetchText(CHANGELOG_URL, proxyUrl, 12);
-    remoteCliVersion = parseCliVersionFromChangelog(changelogMd);
-  } catch (_err) {
-    // Changelog fetch optional when desktop metadata already succeeded.
+    const manifestUrl = `${CLI_MANIFEST_BASE_URL}/${getCliManifestPlatform()}.json`;
+    const manifestJson = fetchText(manifestUrl, proxyUrl, 10);
+    const parsedManifest = parseCliManifestJson(manifestJson);
+    if (parsedManifest && parsedManifest.version) {
+      remoteCliVersion = parsedManifest.version;
+      cliSource = 'official-manifest';
+    }
+  } catch (_manifestErr) {
+    // Official JSON manifest temporarily unreachable; fall back to changelog.md below.
+  }
+
+  if (!remoteCliVersion) {
+    try {
+      const changelogMd = fetchText(CHANGELOG_URL, proxyUrl, 10);
+      remoteCliVersion = parseCliVersionFromChangelog(changelogMd);
+      if (remoteCliVersion) cliSource = 'changelog-fallback';
+    } catch (_err) {
+      // Changelog fetch optional when CLI manifest is also unreachable.
+    }
   }
 
   const resolvedDownloadsDir = expandHome(
@@ -142,6 +207,7 @@ function checkAppUpdates({ appPath, downloadsDir, proxyInfo }) {
       path: agyPath,
       localVersion: localCliVersion,
       remoteVersion: remoteCliVersion,
+      source: cliSource,
       hasUpdate: Boolean(
         agyPath &&
           localCliVersion &&
@@ -268,11 +334,14 @@ function installDesktopDmg(dmgPath, appPath) {
 
 module.exports = {
   STATE_FILE,
+  CLI_MANIFEST_BASE_URL,
   readUpdateState,
   writeUpdateState,
   getLocalDesktopVersion,
   findAgyCliPath,
   getLocalCliVersion,
+  getCliManifestPlatform,
+  parseCliManifestJson,
   parseDesktopDmgFromMarkdown,
   parseCliVersionFromChangelog,
   checkAppUpdates,

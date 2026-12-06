@@ -29,14 +29,20 @@ const {
   mergeLoginShellEnvironment,
   readLoginShellEnvironment
 } = require('../kernel/login-shell-env');
-const { LauncherKernel, StartupError, stripNestedHostEnv } = require('../kernel/runtime');
+const {
+  LauncherKernel,
+  StartupError,
+  stripNestedHostEnv,
+  parseLauncherCliFlags
+} = require('../kernel/runtime');
 const { parseScutilProxy, readSystemProxy, resolveProxy } = require('../plugins/proxy/proxy');
 const { buildInjectionPayload } = require('../plugins/i18n-cdp/payload');
 const {
   shouldInjectTarget,
   readDevToolsActivePort,
   getCandidateCdpPorts,
-  ensureTargetInjected
+  ensureTargetInjected,
+  evaluateDisconnectRecovery
 } = require('../plugins/i18n-cdp/cdp-watcher');
 const {
   translateNotificationPayload,
@@ -44,9 +50,16 @@ const {
 } = require('../plugins/i18n-cdp/notification-i18n');
 const {
   parseDesktopDmgFromMarkdown,
-  parseCliVersionFromChangelog
+  parseCliVersionFromChangelog,
+  parseCliManifestJson,
+  getCliManifestPlatform
 } = require('../plugins/app-updater/updater');
-const { compareVersions } = require('../kernel/macos');
+const {
+  compareVersions,
+  buildLaunchServicesOpenArgs,
+  inspectAntigravityProcess,
+  isShipItRunning
+} = require('../kernel/macos');
 const {
   isTestMode,
   isIsolatedTestPath,
@@ -660,6 +673,227 @@ function createMockCdpServer(initialHash = '') {
     } finally {
       fs.rmSync(tmpHome, { recursive: true, force: true });
     }
+  });
+
+  await test('短板修复 1：LaunchServices open -a 启动归属隔离、多行环境过滤与 --relaunch-bare 免弹窗重启', async () => {
+    assert.strictEqual(typeof buildLaunchServicesOpenArgs, 'function');
+    assert.strictEqual(typeof inspectAntigravityProcess, 'function');
+    assert.strictEqual(typeof parseLauncherCliFlags, 'function');
+
+    const flags = parseLauncherCliFlags(['--relaunch-bare', '--patch=/tmp/a.json']);
+    assert.strictEqual(flags.relaunchBare, true);
+    assert.deepStrictEqual(flags.patchFiles, ['/tmp/a.json']);
+
+    const openArgs = buildLaunchServicesOpenArgs(
+      '/Applications/Antigravity.app',
+      ['--remote-debugging-port=9222', '--proxy-server=http://127.0.0.1:7890'],
+      {
+        PATH: '/opt/homebrew/bin:/usr/bin',
+        HTTP_PROXY: 'http://127.0.0.1:7890',
+        'BASH_FUNC_bad%%': '() { echo hi; }',
+        MULTILINE_VAR: 'line1\nline2'
+      }
+    );
+    assert.strictEqual(openArgs[0], '-a');
+    assert.strictEqual(openArgs[1], '/Applications/Antigravity.app');
+    assert.ok(openArgs.includes('PATH=/opt/homebrew/bin:/usr/bin'));
+    assert.ok(openArgs.includes('HTTP_PROXY=http://127.0.0.1:7890'));
+    assert.ok(!openArgs.some((x) => x.includes('BASH_FUNC')));
+    assert.ok(!openArgs.some((x) => x.includes('MULTILINE_VAR')));
+    const argsIdx = openArgs.indexOf('--args');
+    assert.ok(argsIdx > 1);
+    assert.deepStrictEqual(openArgs.slice(argsIdx + 1), [
+      '--remote-debugging-port=9222',
+      '--proxy-server=http://127.0.0.1:7890'
+    ]);
+
+    const samplePs = [
+      ' 1024 /Applications/Antigravity.app/Contents/Frameworks/Antigravity Helper (GPU).app/Contents/MacOS/Antigravity Helper (GPU) --type=gpu-process',
+      ' 1001 /Applications/Antigravity.app/Contents/MacOS/Antigravity --remote-debugging-port=9222'
+    ].join('\n');
+    const procInfo = inspectAntigravityProcess('/Applications/Antigravity.app', samplePs);
+    assert.deepStrictEqual(procInfo, {
+      running: true,
+      pid: 1001,
+      hasRemoteDebuggingPort: true,
+      remoteDebuggingPort: 9222
+    });
+
+    // Verify LauncherKernel.launch uses LaunchServices + nonInteractiveRestart skips modal dialog
+    const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'agy-ls-launch-test-'));
+    try {
+      const fakeApp = path.join(tmp, 'Antigravity.app');
+      const fakeExec = path.join(fakeApp, 'Contents', 'MacOS', 'Antigravity');
+      fs.mkdirSync(path.dirname(fakeExec), { recursive: true });
+      fs.writeFileSync(fakeExec, '#!/bin/sh\nexit 0\n', { mode: 0o755 });
+
+      let dialogCalled = 0;
+      let quitCalled = 0;
+      let launchedViaLS = null;
+      let runningNow = true;
+
+      const fakeMacos = {
+        ...require('../kernel/macos'),
+        isAntigravityRunning: () => runningNow,
+        showMacDialog: () => {
+          dialogCalled++;
+          return '取消';
+        },
+        quitAntigravityGracefully: async () => {
+          quitCalled++;
+          runningNow = false;
+          return true;
+        },
+        findAvailablePort: async (p) => p,
+        launchAppViaLaunchServices: (appPath, args, env) => {
+          launchedViaLS = { appPath, args, env };
+        }
+      };
+
+      const cfgPath = path.join(tmp, 'config.json');
+      fs.writeFileSync(
+        cfgPath,
+        JSON.stringify({
+          schemaVersion: 2,
+          appPath: fakeApp,
+          inheritLoginShellEnv: false,
+          logFile: path.join(tmp, 'launcher.jsonl'),
+          plugins: {
+            'app-updater': { enabled: false },
+            'native-guardrails': { enabled: false },
+            proxy: { mode: 'fixed', fallbackHttp: 'http://127.0.0.1:7890' },
+            'i18n-cdp': { enabled: false }
+          }
+        })
+      );
+
+      // Inject a tiny test plugin requesting restart on already-running bare app
+      const pDir = path.join(tmp, 'plugins', 'need-restart');
+      fs.mkdirSync(pDir, { recursive: true });
+      fs.writeFileSync(
+        path.join(pDir, 'manifest.json'),
+        JSON.stringify({
+          id: 'need-restart',
+          platforms: [process.platform],
+          hooks: ['onAlreadyRunning', 'onArgsBuild'],
+          main: 'index.js'
+        })
+      );
+      fs.writeFileSync(
+        path.join(pDir, 'index.js'),
+        'module.exports = { onAlreadyRunning(_c, { result }) { result.needsRestart = true; }, onArgsBuild(_c, { args }) { args.push("--remote-debugging-port=9222"); } };'
+      );
+      const cfgWithPlug = JSON.parse(fs.readFileSync(cfgPath, 'utf8'));
+      cfgWithPlug.pluginDirs = [path.join(tmp, 'plugins')];
+      fs.writeFileSync(cfgPath, JSON.stringify(cfgWithPlug));
+
+      const kernel = new LauncherKernel({
+        configPath: cfgPath,
+        macos: fakeMacos,
+        nonInteractiveRestart: true
+      });
+      const res = await kernel.launch();
+      assert.strictEqual(res.action, 'launched');
+      assert.strictEqual(dialogCalled, 0, 'nonInteractiveRestart 模式下不应阻塞弹窗询问');
+      assert.strictEqual(quitCalled, 1);
+      assert.ok(launchedViaLS, 'macOS 应通过 LaunchServices open -a 拉起以保持官方 TCC 归属');
+      assert.strictEqual(launchedViaLS.appPath, fakeApp);
+      assert.ok(launchedViaLS.args.includes('--remote-debugging-port=9222'));
+      assert.strictEqual(launchedViaLS.env.HTTP_PROXY, 'http://127.0.0.1:7890');
+    } finally {
+      fs.rmSync(tmp, { recursive: true, force: true });
+    }
+  });
+
+  await test('短板修复 2：结构化 CLI JSON 清单优先解析、DMG 宽容匹配与默认交还 Squirrel 自更新', () => {
+    assert.strictEqual(typeof parseCliManifestJson, 'function');
+    assert.strictEqual(getCliManifestPlatform('darwin', 'arm64'), 'darwin_arm64');
+    assert.strictEqual(getCliManifestPlatform('darwin', 'x64'), 'darwin_amd64');
+
+    const manifest = parseCliManifestJson(
+      JSON.stringify({
+        version: '1.5.25',
+        url: 'https://storage.googleapis.com/antigravity-public/antigravity-cli/1.5.25/darwin-arm/cli_mac_arm64.tar.gz',
+        sha512: 'abc123'
+      })
+    );
+    assert.strictEqual(manifest.version, '1.5.25');
+
+    // Tolerant DMG link matching even if CDN host or path segments evolve
+    const evolvedMd =
+      '[Mac Silicon](https://dl.antigravity.google/releases/2.40.1/darwin-arm64/Antigravity.dmg)';
+    const parsedDmg = parseDesktopDmgFromMarkdown(evolvedMd, 'arm64');
+    assert.strictEqual(parsedDmg.remoteVersion, '2.40.1');
+    assert.strictEqual(
+      parsedDmg.dmgUrl,
+      'https://dl.antigravity.google/releases/2.40.1/darwin-arm64/Antigravity.dmg'
+    );
+
+    // Default config delegates background desktop updates to built-in Squirrel.Mac
+    const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'agy-upd-default-'));
+    try {
+      const loaded = ensureUserConfig(path.join(tmp, 'config.json'));
+      assert.strictEqual(loaded.config.plugins['app-updater'].autoDownloadDesktop, false);
+      assert.strictEqual(loaded.config.plugins['app-updater'].autoInstallPendingDesktopOnLaunch, false);
+      assert.strictEqual(loaded.config.plugins['app-updater'].autoUpdateCli, true);
+    } finally {
+      fs.rmSync(tmp, { recursive: true, force: true });
+    }
+  });
+
+  await test('短板修复 3：Squirrel 更新/客户端自重启后的端口重绑、ShipIt 等待与单次无感重挂状态机', () => {
+    assert.strictEqual(typeof evaluateDisconnectRecovery, 'function');
+    assert.strictEqual(typeof isShipItRunning, 'function');
+    assert.strictEqual(isShipItRunning('/Applications/Antigravity.app/Contents/Frameworks/Squirrel.framework/Resources/ShipIt\n/sbin/launchd'), true);
+    assert.strictEqual(isShipItRunning('/sbin/launchd\n/usr/sbin/cfprefsd'), false);
+
+    const opts = {
+      maxInitialWaitChecks: 40,
+      maxPostDisconnectChecks: 6,
+      maxShipItWaitChecks: 20,
+      autoHealSelfRestart: true,
+      relaunchCooldownMs: 60000
+    };
+
+    // 1) DevToolsActivePort switched to a new live CDP port -> rebind in place without restarting app
+    const rebind = evaluateDisconnectRecovery(
+      { everConnected: true, lastConnectedAppPid: 1001, consecutiveFailures: 2, autoRelaunchCount: 0, lastAutoRelaunchAt: 0, currentPort: 9222 },
+      { candidateLivePort: 58321, appProcess: { running: true, pid: 1009, hasRemoteDebuggingPort: true }, shipItRunning: false, now: 100000 },
+      opts
+    );
+    assert.deepStrictEqual(rebind, { action: 'rebind-port', port: 58321, appPid: 1009 });
+
+    // 2) Squirrel ShipIt is swapping the bundle while app is temporarily exited -> wait beyond normal 6-tick limit
+    const waitShipIt = evaluateDisconnectRecovery(
+      { everConnected: true, lastConnectedAppPid: 1001, consecutiveFailures: 8, autoRelaunchCount: 0, lastAutoRelaunchAt: 0, currentPort: 9222 },
+      { candidateLivePort: null, appProcess: { running: false, pid: null, hasRemoteDebuggingPort: false }, shipItRunning: true, now: 105000 },
+      opts
+    );
+    assert.deepStrictEqual(waitShipIt, { action: 'wait-shipit' });
+
+    // 3) New PID started by Squirrel without --remote-debugging-port -> trigger one-shot bare relaunch
+    const relaunch = evaluateDisconnectRecovery(
+      { everConnected: true, lastConnectedAppPid: 1001, consecutiveFailures: 9, autoRelaunchCount: 0, lastAutoRelaunchAt: 0, currentPort: 9222 },
+      { candidateLivePort: null, appProcess: { running: true, pid: 2050, hasRemoteDebuggingPort: false }, shipItRunning: false, now: 108000 },
+      opts
+    );
+    assert.deepStrictEqual(relaunch, { action: 'relaunch-bare-restart', newPid: 2050 });
+
+    // 4) Anti-loop guard: never relaunch a second time or within cooldown
+    const blockedLoop = evaluateDisconnectRecovery(
+      { everConnected: true, lastConnectedAppPid: 1001, consecutiveFailures: 9, autoRelaunchCount: 1, lastAutoRelaunchAt: 108000, currentPort: 9222 },
+      { candidateLivePort: null, appProcess: { running: true, pid: 2050, hasRemoteDebuggingPort: false }, shipItRunning: false, now: 110000 },
+      opts
+    );
+    assert.notStrictEqual(blockedLoop.action, 'relaunch-bare-restart');
+
+    // 5) Normal Cmd+Q quit (app not running, no ShipIt, past post-disconnect limit) -> exit cleanly
+    const normalQuit = evaluateDisconnectRecovery(
+      { everConnected: true, lastConnectedAppPid: 1001, consecutiveFailures: 6, autoRelaunchCount: 0, lastAutoRelaunchAt: 0, currentPort: 9222 },
+      { candidateLivePort: null, appProcess: { running: false, pid: null, hasRemoteDebuggingPort: false }, shipItRunning: false, now: 120000 },
+      opts
+    );
+    assert.deepStrictEqual(normalQuit, { action: 'exit-closed' });
   });
 
   console.log(`\n共通过 ${passed} 项测试。`);

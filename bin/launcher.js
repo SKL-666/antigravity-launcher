@@ -1,33 +1,14 @@
 #!/usr/bin/env node
 'use strict';
 
-const { LauncherKernel, CRASH_DIR } = require('../kernel/runtime');
+const { LauncherKernel, CRASH_DIR, parseLauncherCliFlags } = require('../kernel/runtime');
 const { sanitizeUserConfig, USER_CONFIG_PATH } = require('../kernel/config');
 const { handleFatalError } = require('../kernel/recovery');
 
-function parseGlobalFlags(rawArgv) {
-  const patchFiles = [];
-  let safeMode = false;
-  const positional = [];
-
-  for (let i = 0; i < rawArgv.length; i++) {
-    const tok = rawArgv[i];
-    if (tok === '--safe-mode') {
-      safeMode = true;
-    } else if (tok === '--patch' && rawArgv[i + 1]) {
-      patchFiles.push(rawArgv[++i]);
-    } else if (tok.startsWith('--patch=')) {
-      patchFiles.push(tok.slice('--patch='.length));
-    } else {
-      positional.push(tok);
-    }
-  }
-
-  return { patchFiles, safeMode, positional };
-}
-
 async function main() {
-  const { patchFiles, safeMode, positional } = parseGlobalFlags(process.argv.slice(2));
+  const { patchFiles, safeMode, relaunchBare, positional } = parseLauncherCliFlags(
+    process.argv.slice(2)
+  );
   const cmd = positional[0];
 
   if (cmd === 'sanitize-config') {
@@ -36,7 +17,11 @@ async function main() {
     return;
   }
 
-  const kernel = new LauncherKernel({ patchFiles, safeMode });
+  const kernel = new LauncherKernel({
+    patchFiles,
+    safeMode,
+    nonInteractiveRestart: relaunchBare
+  });
 
   if (cmd === '--check' || cmd === 'check') {
     const report = await kernel.runCheck();
@@ -79,10 +64,14 @@ async function main() {
   await kernel.launch();
 }
 
-main().catch((err) => {
-  handleFatalError(err, {
-    crashDir: CRASH_DIR,
-    context: { argv: process.argv.slice(2) }
+if (require.main === module) {
+  main().catch((err) => {
+    handleFatalError(err, {
+      crashDir: CRASH_DIR,
+      context: { argv: process.argv.slice(2) }
+    });
+    process.exit(1);
   });
-  process.exit(1);
-});
+}
+
+module.exports = { main };

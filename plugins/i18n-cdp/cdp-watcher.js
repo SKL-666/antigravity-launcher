@@ -4,12 +4,19 @@ const fs = require('fs');
 const http = require('http');
 const os = require('os');
 const path = require('path');
+const { spawn } = require('child_process');
 const { USER_CONFIG_DIR, ensureUserConfig, createLogger } = require('../../kernel/config');
+const {
+  inspectAntigravityProcess,
+  isShipItRunning,
+  showMacNotification
+} = require('../../kernel/macos');
 const { shouldBlockLiveCdpInTest } = require('../../kernel/test-guard');
 const { buildInjectionPayload, getDictFingerprint } = require('./payload');
 
 const PID_FILE = path.join(USER_CONFIG_DIR, 'watcher.pid');
 const PORT_FILE = path.join(USER_CONFIG_DIR, 'watcher.port');
+const RELAUNCH_STATE_FILE = path.join(USER_CONFIG_DIR, 'state', 'last-auto-relaunch.json');
 
 /**
  * Built-in plugin:// iframe prefixes allowed for UI localization.
@@ -284,6 +291,109 @@ function cleanupWatcherPid() {
   }
 }
 
+function readLastAutoRelaunchAt(stateFile = RELAUNCH_STATE_FILE) {
+  try {
+    if (!fs.existsSync(stateFile)) return 0;
+    const data = JSON.parse(fs.readFileSync(stateFile, 'utf8'));
+    return Number(data && data.lastAutoRelaunchAt) || 0;
+  } catch (_err) {
+    // Missing or unreadable relaunch state file; treat as no prior relaunch.
+    return 0;
+  }
+}
+
+function writeLastAutoRelaunchAt(now, newPid, stateFile = RELAUNCH_STATE_FILE) {
+  try {
+    fs.mkdirSync(path.dirname(stateFile), { recursive: true });
+    fs.writeFileSync(
+      stateFile,
+      JSON.stringify({ lastAutoRelaunchAt: now, newPid, watcherPid: process.pid }, null, 2) + '\n',
+      'utf8'
+    );
+  } catch (_err) {
+    // Best-effort cooldown persistence; in-memory counter still guards current process.
+  }
+}
+
+/**
+ * Pure state machine deciding how the watcher reacts when the active CDP port disconnects.
+ * Distinguishes normal Cmd+Q exit from DevTools port shifts, Squirrel ShipIt updates, and bare self-restarts.
+ */
+function evaluateDisconnectRecovery(state, envSnapshot, options = {}) {
+  const {
+    everConnected = false,
+    lastConnectedAppPid = null,
+    consecutiveFailures = 0,
+    autoRelaunchCount = 0,
+    lastAutoRelaunchAt = 0
+  } = state || {};
+  const {
+    candidateLivePort = null,
+    appProcess = { running: false, pid: null, hasRemoteDebuggingPort: false },
+    shipItRunning = false,
+    now = Date.now()
+  } = envSnapshot || {};
+
+  const maxInitialWaitChecks = Number(options.maxInitialWaitChecks || 40);
+  const maxPostDisconnectChecks = Number(options.maxPostDisconnectChecks || 6);
+  const maxShipItWaitChecks = Number(options.maxShipItWaitChecks || 20);
+  const autoHealSelfRestart = options.autoHealSelfRestart !== false;
+  const relaunchCooldownMs = Number(options.relaunchCooldownMs || 60000);
+
+  if (Number.isInteger(candidateLivePort) && candidateLivePort > 0) {
+    return {
+      action: 'rebind-port',
+      port: candidateLivePort,
+      appPid: appProcess && appProcess.pid ? appProcess.pid : null
+    };
+  }
+
+  if (!everConnected) {
+    return consecutiveFailures >= maxInitialWaitChecks
+      ? { action: 'exit-timeout' }
+      : { action: 'wait' };
+  }
+
+  const pidChangedToBare = Boolean(
+    appProcess &&
+      appProcess.running &&
+      appProcess.pid &&
+      lastConnectedAppPid &&
+      appProcess.pid !== lastConnectedAppPid &&
+      !appProcess.hasRemoteDebuggingPort
+  );
+  const withinCooldown = lastAutoRelaunchAt > 0 && now - lastAutoRelaunchAt < relaunchCooldownMs;
+
+  if (autoHealSelfRestart && pidChangedToBare && autoRelaunchCount < 1 && !withinCooldown) {
+    return { action: 'relaunch-bare-restart', newPid: appProcess.pid };
+  }
+
+  if ((!appProcess || !appProcess.running) && shipItRunning && consecutiveFailures < maxShipItWaitChecks) {
+    return { action: 'wait-shipit' };
+  }
+
+  if (consecutiveFailures >= maxPostDisconnectChecks) {
+    return { action: 'exit-closed' };
+  }
+
+  return { action: 'wait' };
+}
+
+async function probeAlternateLivePort(currentPort, preferredPort) {
+  const candidates = getCandidateCdpPorts({ savedPort: currentPort, preferredPort }).filter(
+    (p) => p !== Number(currentPort)
+  );
+  for (const cand of candidates) {
+    try {
+      const ver = await fetchLocalJson(cand, '/json/version', 800);
+      if (ver && ver.webSocketDebuggerUrl) return cand;
+    } catch (_probeErr) {
+      // Candidate port not listening; continue checking remaining candidates.
+    }
+  }
+  return null;
+}
+
 async function startWatcher(portArg) {
   delete process.env.HTTP_PROXY;
   delete process.env.http_proxy;
@@ -293,9 +403,10 @@ async function startWatcher(portArg) {
   delete process.env.all_proxy;
 
   const { config } = ensureUserConfig();
+  const appPath = config.appPath || '/Applications/Antigravity.app';
   const pluginCfg = (config.plugins && config.plugins['i18n-cdp']) || {};
   const log = createLogger(config.logFile, 'i18n-cdp-watcher');
-  const port = Number(portArg || readDevToolsActivePort() || pluginCfg.cdpPort || 9222);
+  let port = Number(portArg || readDevToolsActivePort() || pluginCfg.cdpPort || 9222);
   const pollIntervalMs = Math.max(500, Number(pluginCfg.pollIntervalMs || 1500));
   const targetFilterOptions = {
     includeAllPluginIframes: pluginCfg.includeAllPluginIframes === true,
@@ -328,10 +439,14 @@ async function startWatcher(portArg) {
 
   const registeredHashes = new Map();
   let everConnected = false;
+  let lastConnectedAppPid = null;
   let consecutiveFailures = 0;
+  let autoRelaunchCount = 0;
+  const lastAutoRelaunchAt = readLastAutoRelaunchAt();
   let tickCount = 0;
   const maxInitialWaitChecks = Math.ceil(60000 / pollIntervalMs);
   const maxPostDisconnectChecks = Math.max(5, Math.ceil(8000 / pollIntervalMs));
+  const maxShipItWaitChecks = Math.max(15, Math.ceil(30000 / pollIntervalMs));
 
   const tick = async () => {
     tickCount++;
@@ -356,6 +471,12 @@ async function startWatcher(portArg) {
 
     try {
       const targets = await fetchLocalJson(port, '/json/list', 2000);
+      if (!everConnected || lastConnectedAppPid === null || tickCount % 5 === 0) {
+        const proc = inspectAntigravityProcess(appPath);
+        if (proc.running && proc.pid) {
+          lastConnectedAppPid = proc.pid;
+        }
+      }
       everConnected = true;
       consecutiveFailures = 0;
 
@@ -375,13 +496,72 @@ async function startWatcher(portArg) {
         if (!activeIds.has(id)) registeredHashes.delete(id);
       }
     } catch (_pollErr) {
-      // CDP port temporarily unreachable (app starting up or shutting down).
+      // CDP port temporarily unreachable (app starting up, updating via ShipIt, or shutting down).
       consecutiveFailures++;
-      const limit = everConnected ? maxPostDisconnectChecks : maxInitialWaitChecks;
-      if (consecutiveFailures >= limit) {
+      const candidateLivePort = await probeAlternateLivePort(port, pluginCfg.cdpPort || 9222);
+      const appProcess = inspectAntigravityProcess(appPath);
+      const shipItRunning = !appProcess.running ? isShipItRunning() : false;
+      const now = Date.now();
+
+      const decision = evaluateDisconnectRecovery(
+        {
+          everConnected,
+          lastConnectedAppPid,
+          consecutiveFailures,
+          autoRelaunchCount,
+          lastAutoRelaunchAt,
+          currentPort: port
+        },
+        { candidateLivePort, appProcess, shipItRunning, now },
+        {
+          maxInitialWaitChecks,
+          maxPostDisconnectChecks,
+          maxShipItWaitChecks,
+          autoHealSelfRestart: pluginCfg.autoHealSelfRestart !== false,
+          relaunchCooldownMs: 60000
+        }
+      );
+
+      if (decision.action === 'rebind-port') {
+        log('INFO', `检测到客户端调试端口迁移 (${port} -> ${decision.port})，自动无缝重绑`);
+        port = decision.port;
+        if (decision.appPid) lastConnectedAppPid = decision.appPid;
+        writeWatcherPid(port);
+        registeredHashes.clear();
+        consecutiveFailures = 0;
+        return;
+      }
+
+      if (decision.action === 'wait-shipit') {
+        if (consecutiveFailures === maxPostDisconnectChecks) {
+          log('INFO', '检测到官方 Squirrel (ShipIt) 正在应用客户端更新，等待重启完成后自动恢复挂载...');
+        }
+        return;
+      }
+
+      if (decision.action === 'relaunch-bare-restart') {
+        autoRelaunchCount++;
+        writeLastAutoRelaunchAt(now, decision.newPid);
         log(
           'INFO',
-          everConnected
+          `检测到客户端内部自重启后缺少调试端口 (旧 PID=${lastConnectedAppPid} -> 新 PID=${decision.newPid})，触发单次无感重挂...`
+        );
+        showMacNotification('检测到客户端更新/自重启，正在自动恢复代理与中文挂载', '反重力自动重挂');
+        cleanupWatcherPid();
+        const launcherEntry = path.resolve(__dirname, '..', '..', 'bin', 'launcher.js');
+        const child = spawn(process.execPath, ['--no-warnings', launcherEntry, '--relaunch-bare'], {
+          detached: true,
+          stdio: 'ignore',
+          env: { ...process.env }
+        });
+        child.unref();
+        process.exit(0);
+      }
+
+      if (decision.action === 'exit-closed' || decision.action === 'exit-timeout') {
+        log(
+          'INFO',
+          decision.action === 'exit-closed'
             ? '检测到 Antigravity 已关闭，汉化守护进程自动退出。'
             : `等待 CDP 端口 ${port} 超时，守护进程自动退出。`
         );
@@ -413,11 +593,13 @@ if (require.main === module) {
 module.exports = {
   PID_FILE,
   PORT_FILE,
+  RELAUNCH_STATE_FILE,
   DEFAULT_BUILTIN_PLUGIN_PREFIXES,
   isAllowedPluginIframeUrl,
   shouldInjectTarget,
   readDevToolsActivePort,
   getCandidateCdpPorts,
+  evaluateDisconnectRecovery,
   fetchLocalJson,
   runCdpCommands,
   ensureTargetInjected,

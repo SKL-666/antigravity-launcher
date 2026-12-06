@@ -28,7 +28,7 @@ function spawnAppUpdateWorker(log) {
 
 module.exports = {
   async beforeLaunch(ctx, { appPath }) {
-    if (ctx.pluginConfig.autoInstallPendingDesktopOnLaunch === false) return;
+    if (ctx.pluginConfig.autoInstallPendingDesktopOnLaunch !== true) return;
     if (ctx.macos.isAntigravityRunning(appPath)) return;
 
     const locked = await ctx.lock.withLock('app-updater', { staleMs: 15 * 60 * 1000 }, () => {
@@ -75,9 +75,9 @@ module.exports = {
     return {
       autoCheckOnLaunch: ctx.pluginConfig.autoCheckOnLaunch !== false,
       autoUpdateCli: ctx.pluginConfig.autoUpdateCli !== false,
-      autoDownloadDesktop: ctx.pluginConfig.autoDownloadDesktop !== false,
+      autoDownloadDesktop: ctx.pluginConfig.autoDownloadDesktop === true,
       autoInstallPendingDesktopOnLaunch:
-        ctx.pluginConfig.autoInstallPendingDesktopOnLaunch !== false,
+        ctx.pluginConfig.autoInstallPendingDesktopOnLaunch === true,
       checkIntervalHours: Number(ctx.pluginConfig.checkIntervalHours ?? 6),
       localDesktopVersion: getLocalDesktopVersion(appPath),
       localCliVersion: getLocalCliVersion(agyPath),

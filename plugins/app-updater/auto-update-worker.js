@@ -63,7 +63,7 @@ async function main() {
           }
         }
 
-        if (pluginCfg.autoDownloadDesktop !== false && info.desktop.hasUpdate && info.desktop.dmgUrl) {
+        if (pluginCfg.autoDownloadDesktop === true && info.desktop.hasUpdate && info.desktop.dmgUrl) {
           const dmgPath = downloadDesktopDmg(
             info.desktop.dmgUrl,
             info.desktop.remoteVersion,

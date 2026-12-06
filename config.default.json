@@ -22,8 +22,8 @@
       "enabled": true,
       "autoCheckOnLaunch": true,
       "autoUpdateCli": true,
-      "autoDownloadDesktop": true,
-      "autoInstallPendingDesktopOnLaunch": true,
+      "autoDownloadDesktop": false,
+      "autoInstallPendingDesktopOnLaunch": false,
       "checkIntervalHours": 6,
       "downloadsDir": "~/.config/antigravity-launcher/downloads"
     },
@@ -34,6 +34,7 @@
       "dictCheckIntervalHours": 4,
       "translateNotifications": true,
       "companionAutoYield": true,
+      "autoHealSelfRestart": true,
       "includeAllPluginIframes": false,
       "customDictPath": "~/.config/antigravity-launcher/custom-dict.json",
       "pollIntervalMs": 1500

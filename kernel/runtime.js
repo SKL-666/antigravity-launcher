@@ -29,6 +29,30 @@ function stripNestedHostEnv(envObj) {
   return cleaned;
 }
 
+function parseLauncherCliFlags(rawArgv = []) {
+  const patchFiles = [];
+  let safeMode = false;
+  let relaunchBare = false;
+  const positional = [];
+
+  for (let i = 0; i < rawArgv.length; i++) {
+    const tok = rawArgv[i];
+    if (tok === '--safe-mode') {
+      safeMode = true;
+    } else if (tok === '--relaunch-bare') {
+      relaunchBare = true;
+    } else if (tok === '--patch' && rawArgv[i + 1]) {
+      patchFiles.push(rawArgv[++i]);
+    } else if (tok.startsWith('--patch=')) {
+      patchFiles.push(tok.slice('--patch='.length));
+    } else {
+      positional.push(tok);
+    }
+  }
+
+  return { patchFiles, safeMode, relaunchBare, positional };
+}
+
 class StartupError extends Error {
   constructor(message, details = {}) {
     super(message);
@@ -48,6 +72,8 @@ class LauncherKernel {
     this.layers = loadedCfg.layers;
     this.origins = loadedCfg.origins;
     this.safeMode = options.safeMode === true;
+    this.nonInteractiveRestart = options.nonInteractiveRestart === true;
+    this.macos = options.macos || macos;
     this.log = options.logger || createLogger(this.config.logFile, 'kernel');
     this.services = new Map();
     this.serviceOwners = new Map();
@@ -141,7 +167,7 @@ class LauncherKernel {
       },
       log: pluginLog,
       expandHome,
-      macos
+      macos: this.macos
     };
   }
 
@@ -233,7 +259,7 @@ class LauncherKernel {
       layers: this.layers,
       appPath,
       appExists: fs.existsSync(appExec),
-      antigravityRunning: macos.isAntigravityRunning(appPath),
+      antigravityRunning: this.macos.isAntigravityRunning(appPath),
       registeredServices: Array.from(this.serviceOwners.entries()).map(([service, owner]) => ({
         service,
         owner
@@ -287,37 +313,43 @@ class LauncherKernel {
     await this.runHook('beforeLaunch', { appPath, appExec });
 
     // 2. Check if already running and let plugins decide whether to attach or request restart
-    const running = macos.isAntigravityRunning(appPath);
+    const running = this.macos.isAntigravityRunning(appPath);
     if (running && !this.safeMode) {
       const attachResult = { handled: false, needsRestart: false, reason: '' };
       await this.runHook('onAlreadyRunning', { appPath, appExec, result: attachResult });
 
       if (attachResult.handled) {
-        macos.activateApp(appPath);
+        this.macos.activateApp(appPath);
         return { action: 'attached' };
       }
 
       if (attachResult.needsRestart) {
-        const choice = macos.showMacDialog(
-          attachResult.reason ||
-            '检测到 Antigravity 已在运行，但缺少启动器环境（调试端口/代理变量）。\n\n是否优雅退出并重新启动？',
-          ['取消', '重启并应用'],
-          '重启并应用'
-        );
-        if (choice !== '重启并应用') {
-          this.log('INFO', '用户取消重启，保持原运行状态');
-          return { action: 'cancelled' };
+        if (!this.nonInteractiveRestart) {
+          const choice = this.macos.showMacDialog(
+            attachResult.reason ||
+              '检测到 Antigravity 已在运行，但缺少启动器环境（调试端口/代理变量）。\n\n是否优雅退出并重新启动？',
+            ['取消', '重启并应用'],
+            '重启并应用'
+          );
+          if (choice !== '重启并应用') {
+            this.log('INFO', '用户取消重启，保持原运行状态');
+            return { action: 'cancelled' };
+          }
+        } else {
+          this.log('INFO', '免交互自动重挂模式触发，正在优雅退出裸运行的 Antigravity 实例...');
         }
-        this.log('INFO', '用户确认重启，正在优雅退出原 Antigravity 实例...');
-        const exited = await macos.quitAntigravityGracefully(appPath, 10000);
+        this.log('INFO', '正在优雅退出原 Antigravity 实例以重新应用启动环境...');
+        const exited = await this.macos.quitAntigravityGracefully(appPath, 10000);
         if (!exited) {
           const msg = '原 Antigravity 未能在 10 秒内完全退出（可能有未保存或弹窗确认）。请手动退出后重试。';
           this.log('WARN', msg);
-          macos.showMacDialog(msg, ['好']);
+          if (!this.nonInteractiveRestart) {
+            this.macos.showMacDialog(msg, ['好']);
+          }
           return { action: 'quit-timeout' };
         }
       } else {
-        macos.activateApp(appPath);
+        this.macos.activateApp(appPath);
         return { action: 'activated' };
       }
     }
@@ -346,24 +378,35 @@ class LauncherKernel {
     }
 
     const childEnv = stripNestedHostEnv({ ...baseEnv, ...injectedEnv });
-    this.log('INFO', `拉起原版 Antigravity (免改签名): ${appExec} ${args.join(' ')}`);
+    let launchedPid = null;
 
-    const appChild = spawn(appExec, args, {
-      detached: true,
-      stdio: 'ignore',
-      env: childEnv
-    });
-    appChild.unref();
+    if (process.platform === 'darwin' && typeof this.macos.launchAppViaLaunchServices === 'function') {
+      this.log('INFO', `通过 macOS LaunchServices 拉起原版 Antigravity (TCC 归属隔离): ${appPath} ${args.join(' ')}`);
+      this.macos.launchAppViaLaunchServices(appPath, args, childEnv);
+      if (typeof this.macos.inspectAntigravityProcess === 'function') {
+        launchedPid = this.macos.inspectAntigravityProcess(appPath).pid;
+      }
+    } else {
+      this.log('INFO', `拉起原版 Antigravity (免改签名): ${appExec} ${args.join(' ')}`);
+      const appChild = spawn(appExec, args, {
+        detached: true,
+        stdio: 'ignore',
+        env: childEnv
+      });
+      appChild.unref();
+      launchedPid = appChild.pid;
+    }
 
     // 5. Post-launch hooks (CDP watcher, background auto-updaters)
-    await this.runHook('afterLaunch', { appPath, appExec, pid: appChild.pid, args, env: injectedEnv });
-    return { action: 'launched', pid: appChild.pid, args };
+    await this.runHook('afterLaunch', { appPath, appExec, pid: launchedPid, args, env: injectedEnv });
+    return { action: 'launched', pid: launchedPid, args };
   }
 }
 
 module.exports = {
   NESTED_HOST_ENV_KEYS,
   stripNestedHostEnv,
+  parseLauncherCliFlags,
   StartupError,
   LauncherKernel,
   CRASH_DIR
