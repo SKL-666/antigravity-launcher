@@ -87,6 +87,16 @@ function readMeterRuntimeState(stateDir) {
   return { watchPid, watchAlive, liveHostPid, liveHostPort, liveHostAlive };
 }
 
+async function waitForPidExit(pid, timeoutMs = 3000, intervalMs = 50) {
+  if (!pid || !isPidAlive(pid)) return true;
+  const deadline = Date.now() + timeoutMs;
+  while (Date.now() < deadline) {
+    await new Promise((resolve) => setTimeout(resolve, intervalMs));
+    if (!isPidAlive(pid)) return true;
+  }
+  return !isPidAlive(pid);
+}
+
 async function isCdpAliveOnPort(port) {
   try {
     const ver = await fetchLocalJson(port, '/json/version', 1200);
@@ -139,6 +149,7 @@ module.exports = {
   VENDOR_METER_DIR,
   buildMeterRunnerEnv,
   readMeterRuntimeState,
+  waitForPidExit,
 
   onInit(ctx) {
     activePort = Number(ctx.pluginConfig.cdpPort || 9222);
@@ -245,7 +256,37 @@ module.exports = {
       if (typeof stopLiveBridge === 'function') {
         await stopLiveBridge({ stateDir });
       }
-      const out = { stopped: true, previousWatchPid: cur.watchPid, previousLiveHostPid: cur.liveHostPid };
+      let watchExited = true;
+      if (cur.watchAlive && cur.watchPid) {
+        watchExited = await waitForPidExit(cur.watchPid, 3000, 50);
+        if (!watchExited) {
+          try {
+            process.kill(cur.watchPid, 'SIGKILL');
+          } catch (_forceKillErr) {
+            // Process exited right before SIGKILL.
+          }
+          watchExited = await waitForPidExit(cur.watchPid, 500, 25);
+        }
+        if (watchExited) {
+          const watchPidPath = path.join(stateDir, 'watch.pid');
+          try {
+            if (fs.existsSync(watchPidPath)) {
+              const raw = JSON.parse(fs.readFileSync(watchPidPath, 'utf8'));
+              if (Number(raw && raw.pid) === cur.watchPid) {
+                fs.unlinkSync(watchPidPath);
+              }
+            }
+          } catch (_pidCleanErr) {
+            // Best-effort cleanup of exited watch.pid.
+          }
+        }
+      }
+      const out = {
+        stopped: true,
+        watchExited,
+        previousWatchPid: cur.watchPid,
+        previousLiveHostPid: cur.liveHostPid
+      };
       console.log(JSON.stringify(out, null, 2));
       return out;
     }

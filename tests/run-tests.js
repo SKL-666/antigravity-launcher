@@ -583,6 +583,272 @@ function createMockCdpServer(initialHash = '') {
     assert.strictEqual(receivedNotifications.length, 1);
     assert.strictEqual(receivedNotifications[0].title, '请求终端操作权限：');
     assert.strictEqual(receivedNotifications[0].body, '智能体正在等待您的输入。');
+
+    // Case 2: Obsidian Prism real runtime global (__agPrismHostI18n active) triggers yield
+    const prismActiveWindow = {
+      __agPrismHostI18n: { getStatus: () => ({ active: true, status: 'active' }) },
+      Notification: FakeNotification
+    };
+    vm.runInContext(
+      bundle.payload,
+      vm.createContext({
+        window: prismActiveWindow,
+        globalThis: prismActiveWindow,
+        console,
+        setInterval: () => 0,
+        clearInterval: () => {}
+      })
+    );
+    assert.strictEqual(prismActiveWindow.__AGY_LAUNCHER_I18N_STATUS__.mode, 'companion-yielded');
+    assert.strictEqual(prismActiveWindow.__agyNotificationI18nHooked, true);
+
+    // Case 2b: Obsidian Prism DOM attribute (data-ag-prism-host-i18n="active") also triggers yield
+    const prismAttrDoc = {
+      readyState: 'loading',
+      addEventListener: () => {},
+      getElementById: () => null,
+      documentElement: { getAttribute: (name) => (name === 'data-ag-prism-host-i18n' ? 'active' : null) }
+    };
+    const prismAttrWindow = { document: prismAttrDoc, Notification: FakeNotification };
+    vm.runInContext(
+      bundle.payload,
+      vm.createContext({
+        window: prismAttrWindow,
+        globalThis: prismAttrWindow,
+        document: prismAttrDoc,
+        console,
+        setInterval: () => 0,
+        clearInterval: () => {}
+      })
+    );
+    assert.strictEqual(prismAttrWindow.__AGY_LAUNCHER_I18N_STATUS__.mode, 'companion-yielded');
+
+    // Case 3: Obsidian Prism host-i18n in yielded state must NOT cause i18n-cdp to yield too
+    const prismYieldedDoc = {
+      readyState: 'loading',
+      addEventListener: () => {},
+      getElementById: () => null,
+      documentElement: { getAttribute: (name) => (name === 'data-ag-prism-host-i18n' ? 'yielded' : null) }
+    };
+    const prismYieldedWindow = {
+      __agPrismHostI18n: { getStatus: () => ({ active: false, status: 'yielded' }) },
+      document: prismYieldedDoc,
+      Notification: FakeNotification
+    };
+    vm.runInContext(
+      bundle.payload,
+      vm.createContext({
+        window: prismYieldedWindow,
+        globalThis: prismYieldedWindow,
+        document: prismYieldedDoc,
+        console,
+        setInterval: () => 0,
+        clearInterval: () => {}
+      })
+    );
+    assert.strictEqual(prismYieldedWindow.__AGY_LAUNCHER_I18N_STATUS__.mode, 'full');
+
+    // Case 4: Obsidian Prism off-blocked and Swarm Layer-B (__agPrismSwarmI18n / attr) trigger yield
+    const prismOffBlockedWin = {
+      __agPrismHostI18n: { getStatus: () => ({ active: true, status: 'off-blocked' }) },
+      Notification: FakeNotification
+    };
+    vm.runInContext(
+      bundle.payload,
+      vm.createContext({
+        window: prismOffBlockedWin,
+        globalThis: prismOffBlockedWin,
+        console,
+        setInterval: () => 0,
+        clearInterval: () => {}
+      })
+    );
+    assert.strictEqual(prismOffBlockedWin.__AGY_LAUNCHER_I18N_STATUS__.mode, 'companion-yielded');
+
+    const prismSwarmWin = {
+      __agPrismSwarmI18n: { getStatus: () => ({ status: 'active' }) },
+      Notification: FakeNotification
+    };
+    vm.runInContext(
+      bundle.payload,
+      vm.createContext({
+        window: prismSwarmWin,
+        globalThis: prismSwarmWin,
+        console,
+        setInterval: () => 0,
+        clearInterval: () => {}
+      })
+    );
+    assert.strictEqual(prismSwarmWin.__AGY_LAUNCHER_I18N_STATUS__.mode, 'companion-yielded');
+
+    const prismSwarmYieldedDoc = {
+      readyState: 'loading',
+      addEventListener: () => {},
+      getElementById: () => null,
+      documentElement: { getAttribute: (name) => (name === 'data-ag-prism-swarm-i18n' ? 'yielded' : null) }
+    };
+    const prismSwarmYieldedWin = {
+      __agPrismSwarmI18n: { getStatus: () => ({ status: 'yielded' }) },
+      document: prismSwarmYieldedDoc,
+      Notification: FakeNotification
+    };
+    vm.runInContext(
+      bundle.payload,
+      vm.createContext({
+        window: prismSwarmYieldedWin,
+        globalThis: prismSwarmYieldedWin,
+        document: prismSwarmYieldedDoc,
+        console,
+        setInterval: () => 0,
+        clearInterval: () => {}
+      })
+    );
+    assert.strictEqual(prismSwarmYieldedWin.__AGY_LAUNCHER_I18N_STATUS__.mode, 'full');
+
+    // Case 5: Dynamic late-arrival yield disconnects prior MutationObservers even with the SAME hash,
+    // and dynamic resume cleanly re-mounts when Prism later yields/disables.
+    let disconnectedCount = 0;
+    let prismAttrState = null;
+    class FakeMO {
+      constructor(cb) {
+        this.cb = cb;
+      }
+      observe() {}
+      disconnect() {
+        disconnectedCount++;
+      }
+    }
+    const dynamicDoc = {
+      readyState: 'loading',
+      addEventListener: () => {},
+      getElementById: () => null,
+      documentElement: { getAttribute: (name) => (name === 'data-ag-prism-host-i18n' ? prismAttrState : null) }
+    };
+    const dynamicWin = {
+      document: dynamicDoc,
+      MutationObserver: FakeMO,
+      Notification: FakeNotification
+    };
+    const dynamicCtx = vm.createContext({
+      window: dynamicWin,
+      globalThis: dynamicWin,
+      document: dynamicDoc,
+      MutationObserver: FakeMO,
+      console,
+      setInterval: () => 0,
+      clearInterval: () => {}
+    });
+    // Initial mount: full mode
+    vm.runInContext(bundle.payload, dynamicCtx);
+    assert.strictEqual(dynamicWin.__AGY_LAUNCHER_I18N_STATUS__.mode, 'full');
+    assert.strictEqual(dynamicWin.__agyDomTranslatorInitialized, true);
+    // Simulate an active observer recorded by wrapper
+    dynamicWin.__agyI18nObservers.push(new FakeMO(() => {}));
+    const prevObsCount = dynamicWin.__agyI18nObservers.length;
+    assert.ok(prevObsCount >= 1);
+
+    // Prism activates late (off-blocked) -> re-evaluating SAME payload must disconnect observers & yield
+    prismAttrState = 'off-blocked';
+    vm.runInContext(bundle.payload, dynamicCtx);
+    assert.strictEqual(dynamicWin.__AGY_LAUNCHER_I18N_STATUS__.mode, 'companion-yielded');
+    assert.strictEqual(dynamicWin.__agyDomTranslatorInitialized, false);
+    assert.strictEqual(disconnectedCount, prevObsCount);
+    assert.strictEqual(dynamicWin.__agyI18nObservers.length, 0);
+
+    // Prism later yields/disables -> re-evaluating SAME payload must resume full mode
+    prismAttrState = 'yielded';
+    vm.runInContext(bundle.payload, dynamicCtx);
+    assert.strictEqual(dynamicWin.__AGY_LAUNCHER_I18N_STATUS__.mode, 'full');
+    assert.strictEqual(dynamicWin.__agyDomTranslatorInitialized, true);
+  });
+
+  await test('v2.3 CDP 动态伴侣退让探测：Prism 晚到激活或退出时无需哈希变更即可触发重挂载', async () => {
+    let probeState = { hash: '', mode: '', externalActive: false };
+    const evals = [];
+    const server = http.createServer((req, res) => {
+      res.writeHead(200, { 'Content-Type': 'application/json' });
+      res.end('[]');
+    });
+    function sendWsText(socket, text) {
+      const payload = Buffer.from(text, 'utf8');
+      const header =
+        payload.length < 126
+          ? Buffer.from([0x81, payload.length])
+          : Buffer.from([0x81, 126, (payload.length >> 8) & 0xff, payload.length & 0xff]);
+      socket.write(Buffer.concat([header, payload]));
+    }
+    server.on('upgrade', (req, socket) => {
+      const key = req.headers['sec-websocket-key'];
+      const accept = crypto.createHash('sha1').update(key + '258EAFA5-E914-47DA-95CA-C5AB0DC85B11').digest('base64');
+      socket.write(
+        'HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\n' +
+          `Sec-WebSocket-Accept: ${accept}\r\n\r\n`
+      );
+      let buf = Buffer.alloc(0);
+      socket.on('data', (chunk) => {
+        buf = Buffer.concat([buf, chunk]);
+        while (buf.length >= 2) {
+          const opcode = buf[0] & 0x0f;
+          const masked = (buf[1] & 0x80) !== 0;
+          let len = buf[1] & 0x7f;
+          let offset = 2;
+          if (len === 126) {
+            if (buf.length < 4) return;
+            len = buf.readUInt16BE(2);
+            offset = 4;
+          }
+          const maskLen = masked ? 4 : 0;
+          if (buf.length < offset + maskLen + len) return;
+          const mask = masked ? buf.subarray(offset, offset + 4) : null;
+          const data = Buffer.from(buf.subarray(offset + maskLen, offset + maskLen + len));
+          buf = buf.subarray(offset + maskLen + len);
+          if (masked) for (let i = 0; i < data.length; i++) data[i] ^= mask[i % 4];
+          if (opcode === 0x8) return socket.end();
+          if (opcode === 0x1) {
+            const msg = JSON.parse(data.toString('utf8'));
+            if (msg.method === 'Runtime.evaluate' && msg.params?.returnByValue) {
+              sendWsText(socket, JSON.stringify({ id: msg.id, result: { result: { type: 'object', value: probeState } } }));
+            } else if (msg.method === 'Runtime.evaluate') {
+              evals.push(msg.params?.expression || '');
+              probeState = {
+                hash: 'hash-dyn',
+                mode: probeState.externalActive ? 'companion-yielded' : 'full',
+                externalActive: probeState.externalActive
+              };
+              sendWsText(socket, JSON.stringify({ id: msg.id, result: { result: { type: 'undefined' } } }));
+            } else {
+              sendWsText(socket, JSON.stringify({ id: msg.id, result: {} }));
+            }
+          }
+        }
+      });
+    });
+    await new Promise((r) => server.listen(0, '127.0.0.1', r));
+    const port = server.address().port;
+    try {
+      const target = { id: 'p-dyn', type: 'page', url: 'https://127.0.0.1:54383/', webSocketDebuggerUrl: `ws://127.0.0.1:${port}/p` };
+      const reg = new Map();
+      const bundle = { hash: 'hash-dyn', payload: '/*payload*/', companionAutoYield: true };
+
+      // 1. Initial inject -> full
+      assert.strictEqual(await ensureTargetInjected(target, bundle, reg), true);
+      assert.strictEqual(probeState.mode, 'full');
+      // 2. Steady state -> skip
+      assert.strictEqual(await ensureTargetInjected(target, bundle, reg), false);
+      // 3. Prism activates late -> triggers re-eval even with same hash
+      probeState = { ...probeState, externalActive: true };
+      assert.strictEqual(await ensureTargetInjected(target, bundle, reg), true);
+      assert.strictEqual(probeState.mode, 'companion-yielded');
+      // 4. Steady state while yielded -> skip
+      assert.strictEqual(await ensureTargetInjected(target, bundle, reg), false);
+      // 5. Prism deactivates -> resumes full mode
+      probeState = { ...probeState, externalActive: false };
+      assert.strictEqual(await ensureTargetInjected(target, bundle, reg), true);
+      assert.strictEqual(probeState.mode, 'full');
+      assert.strictEqual(evals.length, 3);
+    } finally {
+      server.close();
+    }
   });
 
   await test('v2.3 原生无侵入护栏插件：PreToolUse 智能审批及 hooks.json 隔离合并', () => {
@@ -977,6 +1243,67 @@ function createMockCdpServer(initialHash = '') {
       const repSolo = await kSolo.runCheck();
       assert.ok(repSolo.computedArgs.includes('--remote-debugging-port=9442'));
       await kSolo.dispose();
+
+      // Case C: Context Meter detects native Obsidian Prism installation for prismCompanionMode
+      const { detectPrismCompanionMode } = require(path.join(vendorDir, 'install.js'));
+      const fakeHome = path.join(tmp, 'fake-home');
+      assert.strictEqual(
+        detectPrismCompanionMode({ bundleRoot: vendorDir, homeDir: fakeHome, platform: 'darwin', testMode: false }),
+        false
+      );
+      const fakePrismDir = path.join(fakeHome, '.gemini', 'config', 'plugins', 'obsidian-prism');
+      fs.mkdirSync(fakePrismDir, { recursive: true });
+      fs.writeFileSync(path.join(fakePrismDir, 'plugin.json'), JSON.stringify({ name: 'obsidian-prism' }));
+      assert.strictEqual(
+        detectPrismCompanionMode({ bundleRoot: vendorDir, homeDir: fakeHome, platform: 'darwin', testMode: false }),
+        true
+      );
+      // Respect testMode isolation guard and explicit enabled: false in host config.json
+      assert.strictEqual(
+        detectPrismCompanionMode({ bundleRoot: vendorDir, homeDir: fakeHome, platform: 'darwin', testMode: true }),
+        false
+      );
+      fs.writeFileSync(
+        path.join(fakeHome, '.gemini', 'config', 'config.json'),
+        JSON.stringify({ plugins: { 'obsidian-prism': { enabled: false } } })
+      );
+      assert.strictEqual(
+        detectPrismCompanionMode({ bundleRoot: vendorDir, homeDir: fakeHome, platform: 'darwin', testMode: false }),
+        false
+      );
+      fs.writeFileSync(
+        path.join(fakeHome, '.gemini', 'config', 'config.json'),
+        JSON.stringify({ plugins: { 'obsidian-prism': { enabled: true } } })
+      );
+      assert.strictEqual(
+        detectPrismCompanionMode({ bundleRoot: vendorDir, homeDir: fakeHome, platform: 'darwin', testMode: false }),
+        true
+      );
+      // BOM-prefixed config.json with enabled: false and boolean false entry both disable companion mode
+      fs.writeFileSync(
+        path.join(fakeHome, '.gemini', 'config', 'config.json'),
+        '\uFEFF' + JSON.stringify({ plugins: { 'obsidian-prism': { enabled: false } } })
+      );
+      assert.strictEqual(
+        detectPrismCompanionMode({ bundleRoot: vendorDir, homeDir: fakeHome, platform: 'darwin', testMode: false }),
+        false
+      );
+      fs.writeFileSync(
+        path.join(fakeHome, '.gemini', 'config', 'config.json'),
+        JSON.stringify({ plugins: { 'obsidian-prism': false } })
+      );
+      assert.strictEqual(
+        detectPrismCompanionMode({ bundleRoot: vendorDir, homeDir: fakeHome, platform: 'darwin', testMode: false }),
+        false
+      );
+
+      // Case D: waitForPidExit reliably waits for a terminated background process before attach
+      const { spawn } = require('child_process');
+      const { waitForPidExit } = require('../plugins/context-meter');
+      const sleeper = spawn(process.execPath, ['-e', 'setTimeout(() => {}, 10000)'], { stdio: 'ignore' });
+      process.kill(sleeper.pid, 'SIGTERM');
+      const exited = await waitForPidExit(sleeper.pid, 2000, 20);
+      assert.strictEqual(exited, true);
     } finally {
       fs.rmSync(tmp, { recursive: true, force: true });
     }

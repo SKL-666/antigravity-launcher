@@ -60,6 +60,37 @@ function extractAllAsar(archivePath, destDir) {
 
 // findAsarPath 由 ./asar-engine 纯路径共享模块提供并导出
 
+function detectPrismCompanionMode(opts = {}) {
+  const platform = opts.platform || process.platform;
+  const testMode = opts.testMode !== undefined ? Boolean(opts.testMode) : process.env.AG_METER_TEST_MODE === '1';
+  if (platform !== 'darwin' || testMode) return false;
+
+  const bundleRoot = opts.bundleRoot || __dirname;
+  const hasLegacyCompanionFiles = Boolean(
+    (fs.existsSync(path.join(bundleRoot, 'macos-setup', 'attach-prism-launcher.sh')) ||
+      fs.existsSync(path.join(__dirname, 'macos-setup', 'attach-prism-launcher.sh'))) &&
+    (fs.existsSync(path.join(bundleRoot, 'macos-notification-i18n.js')) ||
+      fs.existsSync(path.join(__dirname, 'macos-notification-i18n.js')))
+  );
+  if (hasLegacyCompanionFiles) return true;
+
+  const homeDir = opts.homeDir || os.homedir();
+  const prismPluginJson = path.join(homeDir, '.gemini', 'config', 'plugins', 'obsidian-prism', 'plugin.json');
+  if (!fs.existsSync(prismPluginJson)) return false;
+
+  const hostConfigPath = path.join(homeDir, '.gemini', 'config', 'config.json');
+  try {
+    if (fs.existsSync(hostConfigPath)) {
+      const parsed = JSON.parse(fs.readFileSync(hostConfigPath, 'utf8').replace(/^\uFEFF/, ''));
+      const entry = parsed && parsed.plugins && parsed.plugins['obsidian-prism'];
+      if (entry === false || (entry && typeof entry === 'object' && entry.enabled === false)) {
+        return false;
+      }
+    }
+  } catch { /* Ignore unreadable host config.json; fall back to plugin.json presence. */ }
+  return true;
+}
+
 function postLiveHttpJson(port, token, routePath, origin, body = {}, timeoutMs = 2500) {
   return new Promise((resolve) => {
     try {
@@ -263,12 +294,7 @@ async function tryHotInjectDetailed(options = {}) {
             verified: liveProbeOk
           }));
         }
-        const isPrismCompanion = Boolean(
-          process.platform === 'darwin'
-          && process.env.AG_METER_TEST_MODE !== '1'
-          && (fs.existsSync(path.join(bundleRoot, 'macos-setup', 'attach-prism-launcher.sh')) || fs.existsSync(path.join(__dirname, 'macos-setup', 'attach-prism-launcher.sh')))
-          && (fs.existsSync(path.join(bundleRoot, 'macos-notification-i18n.js')) || fs.existsSync(path.join(__dirname, 'macos-notification-i18n.js')))
-        );
+        const isPrismCompanion = detectPrismCompanionMode({ bundleRoot });
         await evalExpr('window.__AGContextMeterHotReloadContext=' + JSON.stringify({
           expectedVersion: pkgVersion,
           source: options.source || 'cli',
@@ -1172,5 +1198,6 @@ module.exports = {
   extractAsarFile,
   getRendererBuildId,
   getHostCoreBuildId,
-  getWatchBundleBuildId
+  getWatchBundleBuildId,
+  detectPrismCompanionMode
 };

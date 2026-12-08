@@ -12,7 +12,7 @@ const {
   showMacNotification
 } = require('../../kernel/macos');
 const { shouldBlockLiveCdpInTest } = require('../../kernel/test-guard');
-const { buildInjectionPayload, getDictFingerprint } = require('./payload');
+const { buildInjectionPayload, getDictFingerprint, EXTERNAL_I18N_DETECT_EXPR } = require('./payload');
 
 const PID_FILE = path.join(USER_CONFIG_DIR, 'watcher.pid');
 const PORT_FILE = path.join(USER_CONFIG_DIR, 'watcher.port');
@@ -195,28 +195,49 @@ function runCdpCommands(wsUrl, commands, timeoutMs = 8000) {
 }
 
 /**
- * Inject or hot-update a target window/frame based on payload content hash.
- * Accepts either a `{ payload, hash }` bundle object or a raw payload string (legacy callers).
+ * Inject or hot-update a target window/frame based on payload content hash and dynamic
+ * companion auto-yield state (re-evaluating when an external i18n runtime such as Obsidian Prism
+ * activates or deactivates after initial injection).
+ * Accepts either a `{ payload, hash, companionAutoYield }` bundle object or a raw payload string.
  */
 async function ensureTargetInjected(target, payloadOrBundle, registeredHashMap, log) {
   const payload = typeof payloadOrBundle === 'string' ? payloadOrBundle : payloadOrBundle.payload;
   const targetHash =
     typeof payloadOrBundle === 'string' ? 'legacy' : payloadOrBundle.hash || 'legacy';
+  const autoYield =
+    typeof payloadOrBundle === 'string' ? true : payloadOrBundle.companionAutoYield !== false;
 
   const wsUrl = target.webSocketDebuggerUrl;
+  const probeExpr = `(function () {
+    if (typeof window === 'undefined') return { hash: '', mode: '', externalActive: false };
+    var hash = window.__agyI18nPayloadHash || (window.__agyDomTranslatorInitialized ? 'legacy' : '');
+    var mode = (window.__AGY_LAUNCHER_I18N_STATUS__ && window.__AGY_LAUNCHER_I18N_STATUS__.mode) || (window.__agyDomTranslatorInitialized ? 'full' : '');
+    var externalActive = (${EXTERNAL_I18N_DETECT_EXPR})(window);
+    return { hash: hash, mode: mode, externalActive: Boolean(externalActive) };
+  })()`;
   const probe = await runCdpCommands(wsUrl, [
     {
       method: 'Runtime.evaluate',
       params: {
-        expression:
-          '(typeof window !== "undefined" ? (window.__agyI18nPayloadHash || (window.__agyDomTranslatorInitialized ? "legacy" : "")) : "")',
+        expression: probeExpr,
         returnByValue: true,
         silent: true
       }
     }
   ]);
 
-  const currentHash = String(probe[0]?.result?.result?.value || '');
+  const rawProbeVal = probe[0]?.result?.result?.value;
+  let currentHash = '';
+  let currentMode = '';
+  let externalActive = false;
+  if (rawProbeVal && typeof rawProbeVal === 'object') {
+    currentHash = String(rawProbeVal.hash || '');
+    currentMode = String(rawProbeVal.mode || '');
+    externalActive = Boolean(rawProbeVal.externalActive);
+  } else {
+    currentHash = String(rawProbeVal || '');
+  }
+
   const prevRegisteredHash =
     registeredHashMap instanceof Map
       ? registeredHashMap.get(target.id)
@@ -224,7 +245,13 @@ async function ensureTargetInjected(target, payloadOrBundle, registeredHashMap, 
         ? targetHash
         : null;
 
-  if (currentHash === targetHash && prevRegisteredHash === targetHash) {
+  const needsYieldTransition = Boolean(
+    autoYield &&
+      ((externalActive && currentMode === 'full') ||
+        (!externalActive && currentMode === 'companion-yielded'))
+  );
+
+  if (currentHash === targetHash && prevRegisteredHash === targetHash && !needsYieldTransition) {
     return false;
   }
 
@@ -237,7 +264,7 @@ async function ensureTargetInjected(target, payloadOrBundle, registeredHashMap, 
       params: { source: payload }
     });
   }
-  if (currentHash !== targetHash) {
+  if (currentHash !== targetHash || needsYieldTransition) {
     cmds.push({
       method: 'Runtime.evaluate',
       params: {
@@ -255,7 +282,13 @@ async function ensureTargetInjected(target, payloadOrBundle, registeredHashMap, 
       registeredHashMap.add(target.id);
     }
     if (log) {
-      const actionLabel = isHotUpdate ? '已热更新词库' : '已注入汉化脚本';
+      const actionLabel = needsYieldTransition
+        ? externalActive
+          ? '已动态退让外部汉化'
+          : '已恢复内置汉化挂载'
+        : isHotUpdate
+          ? '已热更新词库'
+          : '已注入汉化脚本';
       log('INFO', `${actionLabel} (${targetHash}) -> [${target.type}] ${target.title || target.url}`);
     }
     return true;
