@@ -19,9 +19,12 @@ cp -R "$PROJECT_DIR/vendor" "$RESOURCES_DIR/vendor"
 cp "$PROJECT_DIR/bin/launcher.js" "$RESOURCES_DIR/bin/launcher.js"
 cp "$PROJECT_DIR/config.default.json" "$RESOURCES_DIR/config.default.json"
 
-# Copy Antigravity icon if present
+# Prefer standalone launcher icon; fallback to Antigravity icon if absent
+CUSTOM_ICON="$PROJECT_DIR/assets/AppIcon.icns"
 SOURCE_ICON="/Applications/Antigravity.app/Contents/Resources/icon.icns"
-if [ -f "$SOURCE_ICON" ]; then
+if [ -f "$CUSTOM_ICON" ]; then
+  cp "$CUSTOM_ICON" "$RESOURCES_DIR/AppIcon.icns"
+elif [ -f "$SOURCE_ICON" ]; then
   cp "$SOURCE_ICON" "$RESOURCES_DIR/AppIcon.icns"
 fi
 
