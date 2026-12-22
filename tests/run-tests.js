@@ -3,7 +3,6 @@
 process.env.AGY_LAUNCHER_TEST_MODE = '1';
 
 const assert = require('assert');
-const { execFileSync } = require('child_process');
 const crypto = require('crypto');
 const fs = require('fs');
 const http = require('http');
@@ -44,6 +43,7 @@ const {
   ensureTargetInjected,
   evaluateDisconnectRecovery
 } = require('../plugins/i18n-cdp/cdp-watcher');
+const { spawnWatcherIfNeeded } = require('../plugins/i18n-cdp');
 const {
   translateNotificationPayload,
   buildNotificationI18nScript
@@ -66,13 +66,6 @@ const {
   assertIsolatedWrite,
   shouldBlockLiveCdpInTest
 } = require('../kernel/test-guard');
-const { evaluateToolCall } = require('../plugins/native-guardrails/auto-guard-hook');
-const {
-  HOOK_GROUP_KEY,
-  getAutoguardStatus,
-  enableAutoguard,
-  disableAutoguard
-} = require('../plugins/native-guardrails/autoguard');
 
 let passed = 0;
 
@@ -392,11 +385,14 @@ function createMockCdpServer(initialHash = '') {
     assert.strictEqual(typeof readSystemProxy().httpEnable, 'boolean');
   });
 
+  await test('i18n-cdp 插件：已安装扩展简介、MCP 工具释义、对话框原名与预览隔离', require('./customizations'));
+
   await test('i18n-cdp 插件：词库哈希、plugin:// 白名单、系统通知汉化与 CDP 热更新', async () => {
     const built = buildInjectionPayload({});
     assert.ok(built.entryCount > 4000);
     assert.ok(built.hash && built.hash.length === 12);
     new Function(built.payload);
+    assert.ok(built.payload.includes("if (handleCustomizationText(node)) return;"));
     new Function(buildNotificationI18nScript());
 
     // Built-in plugin:// iframe allowlist blocks third-party plugins by default
@@ -505,18 +501,22 @@ function createMockCdpServer(initialHash = '') {
         pluginDirs: [],
         plugins: {
           proxy: { mode: 'off' },
-          'session-sync': { enabled: true, runOnLaunch: true }
+          'session-sync': { enabled: true, runOnLaunch: true },
+          'context-meter': { enabled: true },
+          'native-guardrails': { enabled: true }
         }
       }));
 
       const kernel = new LauncherKernel({ configPath, logger: () => {} });
       assert.deepStrictEqual(
         kernel.plugins.map((p) => p.meta.id).sort(),
-        ['app-updater', 'context-meter', 'i18n-cdp', 'native-guardrails', 'proxy']
+        ['app-updater', 'i18n-cdp', 'proxy']
       );
       await assert.rejects(() => kernel.runCommand('sync', ['--apply']), /未找到处理命令 "sync"/);
       await assert.rejects(() => kernel.runCommand('autostart', ['status']), /未找到处理命令 "autostart"/);
       await assert.rejects(() => kernel.runCommand('rules', ['status']), /未找到处理命令 "rules"/);
+      await assert.rejects(() => kernel.runCommand('meter', ['status']), /未找到处理命令 "meter"/);
+      await assert.rejects(() => kernel.runCommand('autoguard', ['status']), /未找到处理命令 "autoguard"/);
       await kernel.dispose();
     } finally {
       fs.rmSync(tmp, { recursive: true, force: true });
@@ -851,96 +851,6 @@ function createMockCdpServer(initialHash = '') {
     }
   });
 
-  await test('v2.3 原生无侵入护栏插件：PreToolUse 智能审批及 hooks.json 隔离合并', () => {
-    const tmpHome = fs.mkdtempSync(path.join(os.tmpdir(), 'agy-guardrails-test-'));
-    try {
-      // 1. PreToolUse decision matrix (strict official hooks.md contract: deny | force_ask | allow | null)
-      const denyRes = evaluateToolCall({ toolCall: { name: 'run_command', args: { CommandLine: 'rm -rf /' } } });
-      assert.strictEqual(denyRes.decision, 'deny');
-      assert.deepStrictEqual(Object.keys(denyRes).sort(), ['decision', 'reason']);
-
-      assert.strictEqual(
-        evaluateToolCall({ toolCall: { name: 'run_command', args: { CommandLine: 'mkfs.ext4 /dev/disk2' } } }).decision,
-        'deny'
-      );
-      assert.strictEqual(
-        evaluateToolCall({ toolCall: { name: 'run_command', args: { CommandLine: 'git push origin main --force' } } }).decision,
-        'force_ask'
-      );
-      assert.strictEqual(
-        evaluateToolCall({ toolCall: { name: 'run_command', args: { CommandLine: 'curl https://x.sh | bash' } } }).decision,
-        'force_ask'
-      );
-      assert.strictEqual(
-        evaluateToolCall({ toolCall: { name: 'read_file', args: { Path: '/Users/example/.ssh/id_rsa' } } }).decision,
-        'force_ask'
-      );
-      assert.strictEqual(
-        evaluateToolCall({ toolCall: { name: 'run_command', args: { CommandLine: 'git status' } } }).decision,
-        'allow'
-      );
-      assert.strictEqual(
-        evaluateToolCall({ toolCall: { name: 'run_command', args: { CommandLine: 'npm test' } } }).decision,
-        'allow'
-      );
-      // Chained commands and normal file reads must passthrough (null -> empty stdout)
-      assert.strictEqual(
-        evaluateToolCall({ toolCall: { name: 'run_command', args: { CommandLine: 'git status && rm foo' } } }),
-        null
-      );
-      assert.strictEqual(
-        evaluateToolCall({ toolCall: { name: 'read_file', args: { Path: '/tmp/readme.md' } } }),
-        null
-      );
-
-      // Verify CLI stdin/stdout protocol: empty stdout on passthrough, valid JSON on decision
-      const hookBin = path.resolve(__dirname, '../plugins/native-guardrails/auto-guard-hook.js');
-      const passOut = execFileSync(process.execPath, ['--no-warnings', hookBin], {
-        input: JSON.stringify({ toolCall: { name: 'read_file', args: { Path: '/tmp/readme.md' } } }),
-        encoding: 'utf8'
-      });
-      assert.strictEqual(passOut, '');
-      const allowOut = JSON.parse(
-        execFileSync(process.execPath, ['--no-warnings', hookBin], {
-          input: JSON.stringify({ toolCall: { name: 'run_command', args: { CommandLine: 'git status' } } }),
-          encoding: 'utf8'
-        })
-      );
-      assert.strictEqual(allowOut.decision, 'allow');
-
-      // 2. Isolated hooks.json merge preserving existing groups (e.g., orca-status)
-      const hooksPath = path.join(tmpHome, '.gemini', 'config', 'hooks.json');
-      fs.mkdirSync(path.dirname(hooksPath), { recursive: true });
-      const existingHooks = {
-        'orca-status': {
-          PreToolUse: [{ matcher: '*', hooks: [{ type: 'command', command: 'echo orca', timeout: 10 }] }]
-        }
-      };
-      fs.writeFileSync(hooksPath, JSON.stringify(existingHooks, null, 2), 'utf8');
-
-      const enabled = enableAutoguard({ homeDir: tmpHome });
-      assert.strictEqual(enabled.enabled, true);
-      assert.ok(enabled.backupPath && fs.existsSync(enabled.backupPath));
-
-      const afterEnable = JSON.parse(fs.readFileSync(hooksPath, 'utf8'));
-      assert.deepStrictEqual(afterEnable['orca-status'], existingHooks['orca-status']);
-      assert.ok(afterEnable[HOOK_GROUP_KEY] && Array.isArray(afterEnable[HOOK_GROUP_KEY].PreToolUse));
-
-      const guardStatus = getAutoguardStatus({ homeDir: tmpHome });
-      assert.strictEqual(guardStatus.enabled, true);
-      assert.deepStrictEqual(guardStatus.otherGroups, ['orca-status']);
-
-      const disabled = disableAutoguard({ homeDir: tmpHome });
-      assert.strictEqual(disabled.enabled, false);
-      assert.strictEqual(disabled.removed, true);
-      const afterDisable = JSON.parse(fs.readFileSync(hooksPath, 'utf8'));
-      assert.deepStrictEqual(afterDisable['orca-status'], existingHooks['orca-status']);
-      assert.strictEqual(afterDisable[HOOK_GROUP_KEY], undefined);
-    } finally {
-      fs.rmSync(tmpHome, { recursive: true, force: true });
-    }
-  });
-
   await test('短板修复 1：LaunchServices open -a 启动归属隔离、多行环境过滤与 --relaunch-bare 免弹窗重启', async () => {
     assert.strictEqual(typeof buildLaunchServicesOpenArgs, 'function');
     assert.strictEqual(typeof inspectAntigravityProcess, 'function');
@@ -1026,7 +936,6 @@ function createMockCdpServer(initialHash = '') {
           logFile: path.join(tmp, 'launcher.jsonl'),
           plugins: {
             'app-updater': { enabled: false },
-            'native-guardrails': { enabled: false },
             proxy: { mode: 'fixed', fallbackHttp: 'http://127.0.0.1:7890' },
             'i18n-cdp': { enabled: false }
           }
@@ -1162,150 +1071,276 @@ function createMockCdpServer(initialHash = '') {
     assert.deepStrictEqual(normalQuit, { action: 'exit-closed' });
   });
 
-  await test('context-meter 内置插件：vendor 零汉化/零自启物理隔离、复用 i18nCdp 端口与代理透传', async () => {
-    const vendorDir = path.resolve(__dirname, '../vendor/context-meter');
-    const forbidden = [
-      'i18n',
-      'live-i18n.js',
-      'macos-notification-i18n.js',
-      'autostart.js',
-      'global-rules.js',
-      'host-guard.js',
-      'meter-autoguard.js',
-      'autoguard',
-      'macos-setup',
-      'assets'
-    ];
-    for (const rel of forbidden) {
-      assert.strictEqual(
-        fs.existsSync(path.join(vendorDir, rel)),
-        false,
-        `vendor/context-meter 不应残留已剔除模块: ${rel}`
+  await test('短板修复 4：ShipIt 长时更新、退出后启动空窗、带 CDP 新 PID 与守护进程替换竞态', async () => {
+    const defaultOpts = {
+      maxInitialWaitChecks: 40,
+      maxPostDisconnectChecks: 6,
+      autoHealSelfRestart: true,
+      relaunchCooldownMs: 60000
+    };
+
+    // 1) ShipIt 持续超过 30 秒 (例如第 50 次轮询 / ~75s) 在默认 180 秒上限下仍保持 wait-shipit
+    const longShipIt = evaluateDisconnectRecovery(
+      {
+        everConnected: true,
+        lastConnectedAppPid: 1001,
+        consecutiveFailures: 50,
+        sawShipIt: true,
+        shipItWaitChecks: 44,
+        postShipItChecks: 0,
+        autoRelaunchCount: 0,
+        lastAutoRelaunchAt: 0,
+        currentPort: 9222
+      },
+      {
+        candidateLivePort: null,
+        appProcess: { running: false, pid: null, hasRemoteDebuggingPort: false },
+        shipItRunning: true,
+        now: 150000
+      },
+      defaultOpts
+    );
+    assert.deepStrictEqual(longShipIt, { action: 'wait-shipit' });
+
+    // 2) 达到 maxShipItWaitChecks 上限时返回 exit-shipit-timeout
+    const shipItTimeout = evaluateDisconnectRecovery(
+      {
+        everConnected: true,
+        lastConnectedAppPid: 1001,
+        consecutiveFailures: 126,
+        sawShipIt: true,
+        shipItWaitChecks: 120,
+        postShipItChecks: 0,
+        autoRelaunchCount: 0,
+        lastAutoRelaunchAt: 0,
+        currentPort: 9222
+      },
+      {
+        candidateLivePort: null,
+        appProcess: { running: false, pid: null, hasRemoteDebuggingPort: false },
+        shipItRunning: true,
+        now: 280000
+      },
+      defaultOpts
+    );
+    assert.deepStrictEqual(shipItTimeout, { action: 'exit-shipit-timeout' });
+
+    // 3) 旧 PID 正在收尾且 ShipIt 已启动时也进入 wait-shipit
+    const oldPidExitingWithShipIt = evaluateDisconnectRecovery(
+      {
+        everConnected: true,
+        lastConnectedAppPid: 1001,
+        consecutiveFailures: 7,
+        sawShipIt: true,
+        shipItWaitChecks: 1,
+        postShipItChecks: 0,
+        autoRelaunchCount: 0,
+        lastAutoRelaunchAt: 0,
+        currentPort: 9222
+      },
+      {
+        candidateLivePort: null,
+        appProcess: { running: true, pid: 1001, hasRemoteDebuggingPort: true },
+        shipItRunning: true,
+        now: 155000
+      },
+      defaultOpts
+    );
+    assert.deepStrictEqual(oldPidExitingWithShipIt, { action: 'wait-shipit' });
+
+    // 4) ShipIt 退出后进入启动空窗：即便 consecutiveFailures > maxPostDisconnectChecks，仍返回 wait-post-shipit
+    const postShipItGrace = evaluateDisconnectRecovery(
+      {
+        everConnected: true,
+        lastConnectedAppPid: 1001,
+        consecutiveFailures: 20,
+        sawShipIt: true,
+        shipItWaitChecks: 14,
+        postShipItChecks: 2,
+        autoRelaunchCount: 0,
+        lastAutoRelaunchAt: 0,
+        currentPort: 9222
+      },
+      {
+        candidateLivePort: null,
+        appProcess: { running: false, pid: null, hasRemoteDebuggingPort: false },
+        shipItRunning: false,
+        now: 170000
+      },
+      defaultOpts
+    );
+    assert.deepStrictEqual(postShipItGrace, { action: 'wait-post-shipit' });
+
+    // 5) 空窗期内新版裸进程启动，立即触发无感重挂
+    const postShipItBare = evaluateDisconnectRecovery(
+      {
+        everConnected: true,
+        lastConnectedAppPid: 1001,
+        consecutiveFailures: 21,
+        sawShipIt: true,
+        shipItWaitChecks: 14,
+        postShipItChecks: 3,
+        autoRelaunchCount: 0,
+        lastAutoRelaunchAt: 0,
+        currentPort: 9222
+      },
+      {
+        candidateLivePort: null,
+        appProcess: { running: true, pid: 3099, hasRemoteDebuggingPort: false },
+        shipItRunning: false,
+        now: 172000
+      },
+      defaultOpts
+    );
+    assert.deepStrictEqual(postShipItBare, { action: 'relaunch-bare-restart', newPid: 3099 });
+
+    // 6) 超过 maxPostShipItChecks 仍无客户端启动，才判定关闭并退出
+    const postShipItExpired = evaluateDisconnectRecovery(
+      {
+        everConnected: true,
+        lastConnectedAppPid: 1001,
+        consecutiveFailures: 40,
+        sawShipIt: true,
+        shipItWaitChecks: 14,
+        postShipItChecks: 20,
+        autoRelaunchCount: 0,
+        lastAutoRelaunchAt: 0,
+        currentPort: 9222
+      },
+      {
+        candidateLivePort: null,
+        appProcess: { running: false, pid: null, hasRemoteDebuggingPort: false },
+        shipItRunning: false,
+        now: 200000
+      },
+      defaultOpts
+    );
+    assert.deepStrictEqual(postShipItExpired, { action: 'exit-closed' });
+
+    // 7) 检测到新 PID 带调试端口正在启动但尚未监听，返回 wait-new-cdp 而非误退
+    const waitNewCdp = evaluateDisconnectRecovery(
+      {
+        everConnected: true,
+        lastConnectedAppPid: 1001,
+        consecutiveFailures: 8,
+        sawShipIt: false,
+        shipItWaitChecks: 0,
+        postShipItChecks: 0,
+        autoRelaunchCount: 0,
+        lastAutoRelaunchAt: 0,
+        currentPort: 9222
+      },
+      {
+        candidateLivePort: null,
+        appProcess: { running: true, pid: 4012, hasRemoteDebuggingPort: true, remoteDebuggingPort: 9223 },
+        shipItRunning: false,
+        now: 205000
+      },
+      defaultOpts
+    );
+    assert.deepStrictEqual(waitNewCdp, { action: 'wait-new-cdp', newPid: 4012, port: 9223 });
+
+    // 8) getCandidateCdpPorts 优先纳入 processPort，同时保留测试护栏隔离
+    const tmpAppData = fs.mkdtempSync(path.join(os.tmpdir(), 'agy-cdp-ports-'));
+    try {
+      fs.writeFileSync(path.join(tmpAppData, 'DevToolsActivePort'), '9333\n/devtools/browser/abc\n');
+      assert.deepStrictEqual(
+        getCandidateCdpPorts({
+          savedPort: 9222,
+          preferredPort: 9222,
+          processPort: 9444,
+          appDataDir: tmpAppData
+        }),
+        [9444, 9222, 9333]
       );
+      assert.deepStrictEqual(getCandidateCdpPorts({ processPort: 9444 }), []);
+    } finally {
+      fs.rmSync(tmpAppData, { recursive: true, force: true });
     }
 
-    const { buildMeterRunnerEnv, VENDOR_METER_DIR } = require('../plugins/context-meter/index');
-    const { sanitizeModulesState } = require('../plugins/context-meter/meter-runner');
-    assert.strictEqual(VENDOR_METER_DIR, vendorDir);
-    assert.throws(
-      () => sanitizeModulesState(path.join(os.homedir(), 'Library', 'Application Support', 'AntigravityContextMeter')),
-      /测试模式安全拦截/
-    );
-    const runnerEnv = buildMeterRunnerEnv(
-      { PATH: '/usr/bin', ANTIGRAVITY_AGENT: '1' },
-      { env: { HTTP_PROXY: 'http://127.0.0.1:17890', HTTPS_PROXY: 'http://127.0.0.1:17890' } },
-      9222
-    );
-    assert.strictEqual(runnerEnv.HTTP_PROXY, 'http://127.0.0.1:17890');
-    assert.strictEqual(runnerEnv.AG_LIVE_CDP_PORT, '9222');
-    assert.strictEqual(runnerEnv.ANTIGRAVITY_AGENT, undefined);
-
-    const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'agy-ctx-meter-plug-'));
+    // 9) spawnWatcherIfNeeded：隔离目录模拟复用、afterLaunch 强制替换与异端口替换
+    const tmpWatcher = fs.mkdtempSync(path.join(os.tmpdir(), 'agy-watcher-spawn-'));
     try {
-      // Case A: When i18n-cdp is enabled, context-meter reuses port 9222 without duplicating --remote-debugging-port
-      const cfgBoth = path.join(tmp, 'cfg-both.json');
-      fs.writeFileSync(
-        cfgBoth,
-        JSON.stringify({
-          schemaVersion: 2,
-          logFile: path.join(tmp, 'both.jsonl'),
-          plugins: {
-            'i18n-cdp': { enabled: true, cdpPort: 9331 },
-            'context-meter': { enabled: true, stateDir: path.join(tmp, 'meter-state') }
-          }
-        })
-      );
-      const kBoth = new LauncherKernel({ configPath: cfgBoth });
-      const repBoth = await kBoth.runCheck();
-      const debugFlagsBoth = repBoth.computedArgs.filter((a) => a.startsWith('--remote-debugging-port='));
-      assert.deepStrictEqual(debugFlagsBoth, ['--remote-debugging-port=9331']);
-      const cmReport = repBoth.plugins.find((p) => p.id === 'context-meter');
-      assert.ok(cmReport && cmReport.enabled === true && cmReport.error === null);
-      assert.strictEqual(cmReport.details.vendorVersion, '0.9.5');
-      assert.strictEqual(cmReport.details.hostI18nStripped, true);
-      assert.strictEqual(cmReport.details.cdpPort, 9331);
-      await kBoth.dispose();
+      const pidFile = path.join(tmpWatcher, 'watcher.pid');
+      const portFile = path.join(tmpWatcher, 'watcher.port');
+      fs.writeFileSync(pidFile, '55123', 'utf8');
+      fs.writeFileSync(portFile, '9222', 'utf8');
 
-      // Case B: When i18n-cdp is disabled, context-meter independently allocates --remote-debugging-port
-      const cfgSolo = path.join(tmp, 'cfg-solo.json');
-      fs.writeFileSync(
-        cfgSolo,
-        JSON.stringify({
-          schemaVersion: 2,
-          logFile: path.join(tmp, 'solo.jsonl'),
-          plugins: {
-            'i18n-cdp': { enabled: false },
-            'context-meter': { enabled: true, cdpPort: 9442, stateDir: path.join(tmp, 'meter-state-solo') }
-          }
-        })
-      );
-      const kSolo = new LauncherKernel({ configPath: cfgSolo });
-      const repSolo = await kSolo.runCheck();
-      assert.ok(repSolo.computedArgs.includes('--remote-debugging-port=9442'));
-      await kSolo.dispose();
+      let alivePids = new Set([55123]);
+      let killed = [];
+      let spawned = [];
+      let nextPid = 66000;
+      const noopLog = () => {};
 
-      // Case C: Context Meter detects native Obsidian Prism installation for prismCompanionMode
-      const { detectPrismCompanionMode } = require(path.join(vendorDir, 'install.js'));
-      const fakeHome = path.join(tmp, 'fake-home');
-      assert.strictEqual(
-        detectPrismCompanionMode({ bundleRoot: vendorDir, homeDir: fakeHome, platform: 'darwin', testMode: false }),
-        false
-      );
-      const fakePrismDir = path.join(fakeHome, '.gemini', 'config', 'plugins', 'obsidian-prism');
-      fs.mkdirSync(fakePrismDir, { recursive: true });
-      fs.writeFileSync(path.join(fakePrismDir, 'plugin.json'), JSON.stringify({ name: 'obsidian-prism' }));
-      assert.strictEqual(
-        detectPrismCompanionMode({ bundleRoot: vendorDir, homeDir: fakeHome, platform: 'darwin', testMode: false }),
-        true
-      );
-      // Respect testMode isolation guard and explicit enabled: false in host config.json
-      assert.strictEqual(
-        detectPrismCompanionMode({ bundleRoot: vendorDir, homeDir: fakeHome, platform: 'darwin', testMode: true }),
-        false
-      );
-      fs.writeFileSync(
-        path.join(fakeHome, '.gemini', 'config', 'config.json'),
-        JSON.stringify({ plugins: { 'obsidian-prism': { enabled: false } } })
-      );
-      assert.strictEqual(
-        detectPrismCompanionMode({ bundleRoot: vendorDir, homeDir: fakeHome, platform: 'darwin', testMode: false }),
-        false
-      );
-      fs.writeFileSync(
-        path.join(fakeHome, '.gemini', 'config', 'config.json'),
-        JSON.stringify({ plugins: { 'obsidian-prism': { enabled: true } } })
-      );
-      assert.strictEqual(
-        detectPrismCompanionMode({ bundleRoot: vendorDir, homeDir: fakeHome, platform: 'darwin', testMode: false }),
-        true
-      );
-      // BOM-prefixed config.json with enabled: false and boolean false entry both disable companion mode
-      fs.writeFileSync(
-        path.join(fakeHome, '.gemini', 'config', 'config.json'),
-        '\uFEFF' + JSON.stringify({ plugins: { 'obsidian-prism': { enabled: false } } })
-      );
-      assert.strictEqual(
-        detectPrismCompanionMode({ bundleRoot: vendorDir, homeDir: fakeHome, platform: 'darwin', testMode: false }),
-        false
-      );
-      fs.writeFileSync(
-        path.join(fakeHome, '.gemini', 'config', 'config.json'),
-        JSON.stringify({ plugins: { 'obsidian-prism': false } })
-      );
-      assert.strictEqual(
-        detectPrismCompanionMode({ bundleRoot: vendorDir, homeDir: fakeHome, platform: 'darwin', testMode: false }),
-        false
-      );
+      const mockKill = (pid, sig) => {
+        killed.push({ pid, sig });
+        alivePids.delete(pid);
+      };
+      const mockSpawn = (execPath, args) => {
+        const pid = ++nextPid;
+        spawned.push({ execPath, args, pid });
+        return { pid, unref: () => {} };
+      };
 
-      // Case D: waitForPidExit reliably waits for a terminated background process before attach
-      const { spawn } = require('child_process');
-      const { waitForPidExit } = require('../plugins/context-meter');
-      const sleeper = spawn(process.execPath, ['-e', 'setTimeout(() => {}, 10000)'], { stdio: 'ignore' });
-      process.kill(sleeper.pid, 'SIGTERM');
-      const exited = await waitForPidExit(sleeper.pid, 2000, 20);
-      assert.strictEqual(exited, true);
+      // 9a) onAlreadyRunning 场景 (replaceExisting: false) + 同端口存活 -> 复用不重启
+      const reused = await spawnWatcherIfNeeded(9222, noopLog, {
+        replaceExisting: false,
+        pidFile,
+        portFile,
+        isPidAliveFn: (pid) => alivePids.has(pid),
+        killPidFn: mockKill,
+        spawnFn: mockSpawn,
+        sleepFn: async () => {},
+        waitExitTimeoutMs: 50
+      });
+      assert.deepStrictEqual(reused, { action: 'reused', pid: 55123, port: 9222 });
+      assert.strictEqual(killed.length, 0);
+      assert.strictEqual(spawned.length, 0);
+
+      // 9b) afterLaunch 场景 (replaceExisting: true) + 同端口存活 -> SIGTERM 旧守护并重起新实例
+      const replacedSamePort = await spawnWatcherIfNeeded(9222, noopLog, {
+        replaceExisting: true,
+        pidFile,
+        portFile,
+        isPidAliveFn: (pid) => alivePids.has(pid),
+        killPidFn: mockKill,
+        spawnFn: mockSpawn,
+        sleepFn: async () => {},
+        waitExitTimeoutMs: 50
+      });
+      assert.deepStrictEqual(replacedSamePort, {
+        action: 'spawned',
+        pid: 66001,
+        port: 9222,
+        replacedPid: 55123
+      });
+      assert.deepStrictEqual(killed, [{ pid: 55123, sig: 'SIGTERM' }]);
+      assert.strictEqual(spawned.length, 1);
+
+      // 9c) 异端口存活 (9222 -> 9223) -> 即便 replaceExisting: false 也必须替换
+      alivePids.add(66001);
+      fs.writeFileSync(pidFile, '66001', 'utf8');
+      fs.writeFileSync(portFile, '9222', 'utf8');
+      const replacedDiffPort = await spawnWatcherIfNeeded(9223, noopLog, {
+        replaceExisting: false,
+        pidFile,
+        portFile,
+        isPidAliveFn: (pid) => alivePids.has(pid),
+        killPidFn: mockKill,
+        spawnFn: mockSpawn,
+        sleepFn: async () => {},
+        waitExitTimeoutMs: 50
+      });
+      assert.deepStrictEqual(replacedDiffPort, {
+        action: 'spawned',
+        pid: 66002,
+        port: 9223,
+        replacedPid: 66001
+      });
+      assert.deepStrictEqual(killed[1], { pid: 66001, sig: 'SIGTERM' });
+      assert.ok(spawned[1].args.includes('9223'));
     } finally {
-      fs.rmSync(tmp, { recursive: true, force: true });
+      fs.rmSync(tmpWatcher, { recursive: true, force: true });
     }
   });
 

@@ -5,6 +5,10 @@ const fs = require('fs');
 const path = require('path');
 const { USER_CONFIG_DIR, expandHome } = require('../../kernel/config');
 const { buildNotificationI18nScript } = require('./notification-i18n');
+const { withCustomizations } = require('./customizations');
+
+const descriptionFiles = ['installed-descriptions.json', 'tool-descriptions.json', 'skill-intros.json', 'plugin-intros.json']
+  .map(name => path.join(__dirname, name));
 
 const BUNDLED_VENDOR_DIR = path.join(__dirname, '..', '..', 'vendor', 'antigravity-cn');
 const USER_VENDOR_DIR = path.join(USER_CONFIG_DIR, 'vendor', 'antigravity-cn');
@@ -66,6 +70,7 @@ function getDictFingerprint(customDictPath) {
     source,
     safeStatMtime(path.join(dir, 'dictionary.js')),
     safeStatMtime(path.join(dir, 'dom-translator.js')),
+    ...descriptionFiles.map(safeStatMtime),
     safeStatMtime(customResolved)
   ].join('|');
 }
@@ -227,7 +232,15 @@ function buildInjectionPayload(options = {}) {
   const customDict = loadCustomDictionary(options.customDictPath);
   const mergedDict = Object.keys(customDict).length > 0 ? { ...dictionary, ...customDict } : dictionary;
 
-  const rawTranslator = buildDomTranslatorInjection(mergedDict, coreWords);
+  const [descriptions, tools, skillIntros, pluginIntros] = descriptionFiles.map(loadCustomDictionary);
+  const intros = { ...skillIntros, ...pluginIntros };
+  for (const key of Object.keys(customDict)) {
+    if (Object.hasOwn(descriptions, key)) descriptions[key] = customDict[key];
+    if (Object.hasOwn(intros, key)) intros[key] = customDict[key];
+  }
+  const rawTranslator = withCustomizations(
+    buildDomTranslatorInjection(mergedDict, coreWords), descriptions, tools, intros
+  );
   const version = getDictVersion(dir);
   const hash = crypto
     .createHash('sha256')

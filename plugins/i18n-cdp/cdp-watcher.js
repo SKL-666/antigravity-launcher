@@ -97,12 +97,18 @@ function readDevToolsActivePort(appDataDir = getDefaultAntigravityAppDataDir()) 
   }
 }
 
-function getCandidateCdpPorts({ savedPort = null, preferredPort = 9222, appDataDir, explicitTestPort = null } = {}) {
+function getCandidateCdpPorts({
+  savedPort = null,
+  preferredPort = 9222,
+  processPort = null,
+  appDataDir,
+  explicitTestPort = null
+} = {}) {
   if (shouldBlockLiveCdpInTest({ appDataDir, explicitTestPort })) {
     return [];
   }
   const activePort = readDevToolsActivePort(appDataDir);
-  const candidates = [explicitTestPort, savedPort, activePort, preferredPort]
+  const candidates = [explicitTestPort, processPort, savedPort, activePort, preferredPort]
     .map((p) => Number(p))
     .filter((p) => Number.isInteger(p) && p >= 1 && p <= 65535);
   return Array.from(new Set(candidates));
@@ -358,8 +364,15 @@ function evaluateDisconnectRecovery(state, envSnapshot, options = {}) {
     lastConnectedAppPid = null,
     consecutiveFailures = 0,
     autoRelaunchCount = 0,
-    lastAutoRelaunchAt = 0
+    lastAutoRelaunchAt = 0,
+    sawShipIt = false
   } = state || {};
+  const shipItWaitChecks = Number.isFinite(state && state.shipItWaitChecks)
+    ? state.shipItWaitChecks
+    : consecutiveFailures;
+  const postShipItChecks = Number.isFinite(state && state.postShipItChecks)
+    ? state.postShipItChecks
+    : 0;
   const {
     candidateLivePort = null,
     appProcess = { running: false, pid: null, hasRemoteDebuggingPort: false },
@@ -369,7 +382,8 @@ function evaluateDisconnectRecovery(state, envSnapshot, options = {}) {
 
   const maxInitialWaitChecks = Number(options.maxInitialWaitChecks || 40);
   const maxPostDisconnectChecks = Number(options.maxPostDisconnectChecks || 6);
-  const maxShipItWaitChecks = Number(options.maxShipItWaitChecks || 20);
+  const maxShipItWaitChecks = Number(options.maxShipItWaitChecks || 120);
+  const maxPostShipItChecks = Number(options.maxPostShipItChecks || 20);
   const autoHealSelfRestart = options.autoHealSelfRestart !== false;
   const relaunchCooldownMs = Number(options.relaunchCooldownMs || 60000);
 
@@ -391,8 +405,7 @@ function evaluateDisconnectRecovery(state, envSnapshot, options = {}) {
     appProcess &&
       appProcess.running &&
       appProcess.pid &&
-      lastConnectedAppPid &&
-      appProcess.pid !== lastConnectedAppPid &&
+      (lastConnectedAppPid ? appProcess.pid !== lastConnectedAppPid : sawShipIt) &&
       !appProcess.hasRemoteDebuggingPort
   );
   const withinCooldown = lastAutoRelaunchAt > 0 && now - lastAutoRelaunchAt < relaunchCooldownMs;
@@ -401,8 +414,39 @@ function evaluateDisconnectRecovery(state, envSnapshot, options = {}) {
     return { action: 'relaunch-bare-restart', newPid: appProcess.pid };
   }
 
-  if ((!appProcess || !appProcess.running) && shipItRunning && consecutiveFailures < maxShipItWaitChecks) {
-    return { action: 'wait-shipit' };
+  const pidChangedWithCdp = Boolean(
+    appProcess &&
+      appProcess.running &&
+      appProcess.pid &&
+      lastConnectedAppPid &&
+      appProcess.pid !== lastConnectedAppPid &&
+      appProcess.hasRemoteDebuggingPort
+  );
+  if (
+    pidChangedWithCdp &&
+    (consecutiveFailures < maxInitialWaitChecks || (sawShipIt && postShipItChecks < maxPostShipItChecks))
+  ) {
+    return {
+      action: 'wait-new-cdp',
+      newPid: appProcess.pid,
+      port: appProcess.remoteDebuggingPort || null
+    };
+  }
+
+  const shipItWaiting = Boolean(
+    (!appProcess ||
+      !appProcess.running ||
+      (lastConnectedAppPid && appProcess.pid === lastConnectedAppPid)) &&
+      shipItRunning
+  );
+  if (shipItWaiting) {
+    return shipItWaitChecks < maxShipItWaitChecks
+      ? { action: 'wait-shipit' }
+      : { action: 'exit-shipit-timeout' };
+  }
+
+  if (sawShipIt && !shipItRunning && postShipItChecks < maxPostShipItChecks) {
+    return { action: 'wait-post-shipit' };
   }
 
   if (consecutiveFailures >= maxPostDisconnectChecks) {
@@ -412,8 +456,8 @@ function evaluateDisconnectRecovery(state, envSnapshot, options = {}) {
   return { action: 'wait' };
 }
 
-async function probeAlternateLivePort(currentPort, preferredPort) {
-  const candidates = getCandidateCdpPorts({ savedPort: currentPort, preferredPort }).filter(
+async function probeAlternateLivePort(currentPort, preferredPort, processPort = null) {
+  const candidates = getCandidateCdpPorts({ savedPort: currentPort, preferredPort, processPort }).filter(
     (p) => p !== Number(currentPort)
   );
   for (const cand of candidates) {
@@ -477,130 +521,190 @@ async function startWatcher(portArg) {
   let autoRelaunchCount = 0;
   const lastAutoRelaunchAt = readLastAutoRelaunchAt();
   let tickCount = 0;
+  let sawShipIt = false;
+  let shipItWaitChecks = 0;
+  let postShipItChecks = 0;
+  let loggedShipItWait = false;
+  let loggedPostShipItWait = false;
+  let tickInFlight = false;
   const maxInitialWaitChecks = Math.ceil(60000 / pollIntervalMs);
   const maxPostDisconnectChecks = Math.max(5, Math.ceil(8000 / pollIntervalMs));
-  const maxShipItWaitChecks = Math.max(15, Math.ceil(30000 / pollIntervalMs));
+  const shipItWaitTimeoutMs = Math.max(30000, Number(pluginCfg.shipItWaitTimeoutMs || 180000));
+  const postShipItGraceMs = Math.max(10000, Number(pluginCfg.postShipItGraceMs || 30000));
+  const maxShipItWaitChecks = Math.max(20, Math.ceil(shipItWaitTimeoutMs / pollIntervalMs));
+  const maxPostShipItChecks = Math.max(8, Math.ceil(postShipItGraceMs / pollIntervalMs));
 
   const tick = async () => {
-    tickCount++;
-    if (tickCount % 5 === 0) {
-      const nextFp = getDictFingerprint(pluginCfg.customDictPath);
-      if (nextFp !== lastFingerprint) {
-        try {
-          const nextBuilt = buildInjectionPayload(payloadOptions);
-          lastFingerprint = nextFp;
-          if (nextBuilt.hash !== built.hash) {
-            log(
-              'INFO',
-              `检测到磁盘词库变更 (v${built.version}#${built.hash} -> v${nextBuilt.version}#${nextBuilt.hash})，触发运行中窗口热更新`
-            );
-            built = nextBuilt;
-          }
-        } catch (reloadErr) {
-          log('WARN', `重新组装词库失败，保留当前版本继续运行: ${reloadErr.message}`);
-        }
-      }
-    }
-
+    if (tickInFlight) return;
+    tickInFlight = true;
     try {
-      const targets = await fetchLocalJson(port, '/json/list', 2000);
-      if (!everConnected || lastConnectedAppPid === null || tickCount % 5 === 0) {
-        const proc = inspectAntigravityProcess(appPath);
-        if (proc.running && proc.pid) {
-          lastConnectedAppPid = proc.pid;
+      tickCount++;
+      if (tickCount % 5 === 0) {
+        const nextFp = getDictFingerprint(pluginCfg.customDictPath);
+        if (nextFp !== lastFingerprint) {
+          try {
+            const nextBuilt = buildInjectionPayload(payloadOptions);
+            lastFingerprint = nextFp;
+            if (nextBuilt.hash !== built.hash) {
+              log(
+                'INFO',
+                `检测到磁盘词库变更 (v${built.version}#${built.hash} -> v${nextBuilt.version}#${nextBuilt.hash})，触发运行中窗口热更新`
+              );
+              built = nextBuilt;
+            }
+          } catch (reloadErr) {
+            log('WARN', `重新组装词库失败，保留当前版本继续运行: ${reloadErr.message}`);
+          }
         }
       }
-      everConnected = true;
-      consecutiveFailures = 0;
 
-      const activeIds = new Set();
-      for (const target of targets) {
-        activeIds.add(target.id);
-        if (!shouldInjectTarget(target, targetFilterOptions)) continue;
-        try {
-          await ensureTargetInjected(target, built, registeredHashes, log);
-        } catch (_injectErr) {
-          // Target closed or navigated mid-injection; clear registration to retry next tick.
-          registeredHashes.delete(target.id);
+      try {
+        const targets = await fetchLocalJson(port, '/json/list', 2000);
+        if (!everConnected || lastConnectedAppPid === null || consecutiveFailures > 0 || tickCount % 5 === 0) {
+          const proc = inspectAntigravityProcess(appPath);
+          if (proc.running && proc.pid) {
+            lastConnectedAppPid = proc.pid;
+          }
         }
-      }
-
-      for (const id of Array.from(registeredHashes.keys())) {
-        if (!activeIds.has(id)) registeredHashes.delete(id);
-      }
-    } catch (_pollErr) {
-      // CDP port temporarily unreachable (app starting up, updating via ShipIt, or shutting down).
-      consecutiveFailures++;
-      const candidateLivePort = await probeAlternateLivePort(port, pluginCfg.cdpPort || 9222);
-      const appProcess = inspectAntigravityProcess(appPath);
-      const shipItRunning = !appProcess.running ? isShipItRunning() : false;
-      const now = Date.now();
-
-      const decision = evaluateDisconnectRecovery(
-        {
-          everConnected,
-          lastConnectedAppPid,
-          consecutiveFailures,
-          autoRelaunchCount,
-          lastAutoRelaunchAt,
-          currentPort: port
-        },
-        { candidateLivePort, appProcess, shipItRunning, now },
-        {
-          maxInitialWaitChecks,
-          maxPostDisconnectChecks,
-          maxShipItWaitChecks,
-          autoHealSelfRestart: pluginCfg.autoHealSelfRestart !== false,
-          relaunchCooldownMs: 60000
-        }
-      );
-
-      if (decision.action === 'rebind-port') {
-        log('INFO', `检测到客户端调试端口迁移 (${port} -> ${decision.port})，自动无缝重绑`);
-        port = decision.port;
-        if (decision.appPid) lastConnectedAppPid = decision.appPid;
-        writeWatcherPid(port);
-        registeredHashes.clear();
+        everConnected = true;
         consecutiveFailures = 0;
-        return;
-      }
+        sawShipIt = false;
+        shipItWaitChecks = 0;
+        postShipItChecks = 0;
+        loggedShipItWait = false;
+        loggedPostShipItWait = false;
 
-      if (decision.action === 'wait-shipit') {
-        if (consecutiveFailures === maxPostDisconnectChecks) {
-          log('INFO', '检测到官方 Squirrel (ShipIt) 正在应用客户端更新，等待重启完成后自动恢复挂载...');
+        const activeIds = new Set();
+        for (const target of targets) {
+          activeIds.add(target.id);
+          if (!shouldInjectTarget(target, targetFilterOptions)) continue;
+          try {
+            await ensureTargetInjected(target, built, registeredHashes, log);
+          } catch (_injectErr) {
+            // Target closed or navigated mid-injection; clear registration to retry next tick.
+            registeredHashes.delete(target.id);
+          }
         }
-        return;
-      }
 
-      if (decision.action === 'relaunch-bare-restart') {
-        autoRelaunchCount++;
-        writeLastAutoRelaunchAt(now, decision.newPid);
-        log(
-          'INFO',
-          `检测到客户端内部自重启后缺少调试端口 (旧 PID=${lastConnectedAppPid} -> 新 PID=${decision.newPid})，触发单次无感重挂...`
+        for (const id of Array.from(registeredHashes.keys())) {
+          if (!activeIds.has(id)) registeredHashes.delete(id);
+        }
+      } catch (_pollErr) {
+        // CDP port temporarily unreachable (app starting up, updating via ShipIt, or shutting down).
+        consecutiveFailures++;
+        const appProcess = inspectAntigravityProcess(appPath);
+        const candidateLivePort = await probeAlternateLivePort(
+          port,
+          pluginCfg.cdpPort || 9222,
+          appProcess.remoteDebuggingPort
         );
-        showMacNotification('检测到客户端更新/自重启，正在自动恢复代理与中文挂载', '反重力自动重挂');
-        cleanupWatcherPid();
-        const launcherEntry = path.resolve(__dirname, '..', '..', 'bin', 'launcher.js');
-        const child = spawn(process.execPath, ['--no-warnings', launcherEntry, '--relaunch-bare'], {
-          detached: true,
-          stdio: 'ignore',
-          env: { ...process.env }
-        });
-        child.unref();
-        process.exit(0);
-      }
+        const shipItRunning = isShipItRunning();
+        const now = Date.now();
 
-      if (decision.action === 'exit-closed' || decision.action === 'exit-timeout') {
-        log(
-          'INFO',
-          decision.action === 'exit-closed'
-            ? '检测到 Antigravity 已关闭，汉化守护进程自动退出。'
-            : `等待 CDP 端口 ${port} 超时，守护进程自动退出。`
+        if (shipItRunning) {
+          sawShipIt = true;
+          shipItWaitChecks++;
+          postShipItChecks = 0;
+          loggedPostShipItWait = false;
+        } else if (sawShipIt) {
+          postShipItChecks++;
+        }
+
+        const decision = evaluateDisconnectRecovery(
+          {
+            everConnected,
+            lastConnectedAppPid,
+            consecutiveFailures,
+            autoRelaunchCount,
+            lastAutoRelaunchAt,
+            currentPort: port,
+            sawShipIt,
+            shipItWaitChecks,
+            postShipItChecks
+          },
+          { candidateLivePort, appProcess, shipItRunning, now },
+          {
+            maxInitialWaitChecks,
+            maxPostDisconnectChecks,
+            maxShipItWaitChecks,
+            maxPostShipItChecks,
+            autoHealSelfRestart: pluginCfg.autoHealSelfRestart !== false,
+            relaunchCooldownMs: 60000
+          }
         );
-        cleanupWatcherPid();
-        process.exit(0);
+
+        if (decision.action === 'rebind-port') {
+          log('INFO', `检测到客户端调试端口迁移 (${port} -> ${decision.port})，自动无缝重绑`);
+          port = decision.port;
+          if (decision.appPid) lastConnectedAppPid = decision.appPid;
+          writeWatcherPid(port);
+          registeredHashes.clear();
+          consecutiveFailures = 0;
+          sawShipIt = false;
+          shipItWaitChecks = 0;
+          postShipItChecks = 0;
+          loggedShipItWait = false;
+          loggedPostShipItWait = false;
+          return;
+        }
+
+        if (decision.action === 'wait-shipit') {
+          if (!loggedShipItWait) {
+            loggedShipItWait = true;
+            log('INFO', '检测到官方 Squirrel (ShipIt) 正在应用客户端更新，等待重启完成后自动恢复挂载...');
+          }
+          return;
+        }
+
+        if (decision.action === 'wait-post-shipit') {
+          if (!loggedPostShipItWait) {
+            loggedPostShipItWait = true;
+            log('INFO', '官方 Squirrel (ShipIt) 更新进程已结束，继续等待新版 Antigravity 启动并恢复挂载...');
+          }
+          return;
+        }
+
+        if (decision.action === 'wait-new-cdp') {
+          return;
+        }
+
+        if (decision.action === 'relaunch-bare-restart') {
+          autoRelaunchCount++;
+          writeLastAutoRelaunchAt(now, decision.newPid);
+          log(
+            'INFO',
+            `检测到客户端内部自重启后缺少调试端口 (旧 PID=${lastConnectedAppPid} -> 新 PID=${decision.newPid})，触发单次无感重挂...`
+          );
+          showMacNotification('检测到客户端更新/自重启，正在自动恢复代理与中文挂载', '反重力自动重挂');
+          cleanupWatcherPid();
+          const launcherEntry = path.resolve(__dirname, '..', '..', 'bin', 'launcher.js');
+          const child = spawn(process.execPath, ['--no-warnings', launcherEntry, '--relaunch-bare'], {
+            detached: true,
+            stdio: 'ignore',
+            env: { ...process.env }
+          });
+          child.unref();
+          process.exit(0);
+        }
+
+        if (
+          decision.action === 'exit-closed' ||
+          decision.action === 'exit-timeout' ||
+          decision.action === 'exit-shipit-timeout'
+        ) {
+          const exitMsg =
+            decision.action === 'exit-shipit-timeout'
+              ? '等待官方 Squirrel (ShipIt) 更新超时，汉化守护进程自动退出。'
+              : decision.action === 'exit-closed'
+                ? '检测到 Antigravity 已关闭，汉化守护进程自动退出。'
+                : `等待 CDP 端口 ${port} 超时，守护进程自动退出。`;
+          log('INFO', exitMsg);
+          cleanupWatcherPid();
+          process.exit(0);
+        }
       }
+    } finally {
+      tickInFlight = false;
     }
   };
 
