@@ -1,6 +1,6 @@
 # 参考项目与开源致谢存档
 
-本文档记录 `antigravity-launcher` 迭代过程中直接复用或参考设计思路的开源项目、对应版本与许可证、在本项目中的落地点，以及未采纳/已裁剪部分的取舍原因，方便后续维护与溯源。
+本文档记录 `antigravity-launcher` 迭代过程中直接复用、参考设计思路或考虑运行态共存兼容的开源项目，对应版本与许可证、在本项目中的落地点，以及未采纳/已剔除部分的取舍原因，方便后续维护与溯源。
 
 ---
 
@@ -8,7 +8,7 @@
 
 - **仓库**：https://github.com/antigravity-cn-community/Antigravity-Chinese-Localization
 - **许可证**：MIT License（完整许可证副本已随上游文件保留于 `vendor/antigravity-cn/LICENSE`）
-- **使用方式**：直接复用核心词库与防误翻 DOM 翻译构建器，并支持在线拉取更新至 `~/.config/antigravity-launcher/vendor/antigravity-cn`。
+- **使用方式**：直接复用核心词库与防误翻 DOM 翻译构建器（仓库内置兜底词库版本为 `v2.35.2`），并支持在线拉取更新至 `~/.config/antigravity-launcher/vendor/antigravity-cn`。
 - **落地点**：
   - `vendor/antigravity-cn/`（内置兜底词库与 `dom-translator.js` / `build-injection.js`）
   - `plugins/i18n-cdp/payload.js`、`plugins/i18n-cdp/update-dict.js`、`plugins/i18n-cdp/auto-update-worker.js`
@@ -40,12 +40,21 @@
   - 嵌套宿主环境变量清理（防套娃剥离 `ELECTRON_RUN_AS_NODE` 与 `ANTIGRAVITY_*`）：`kernel/runtime.js`、`bin/build-app.sh`
   - `DevToolsActivePort` 自动发现与候选端口回退：`plugins/i18n-cdp/cdp-watcher.js`
   - 内置 `plugin://` iframe 白名单与零 DOM 扫描 macOS 系统通知汉化：`plugins/i18n-cdp/cdp-watcher.js`、`plugins/i18n-cdp/notification-i18n.js`
-  - 基于内容哈希的词库热更新（免重启窗口）与伴侣自动退让协议（检测到外部整页汉化插件时让出 DOM 翻译仅保留通知汉化）：`plugins/i18n-cdp/payload.js`
+  - 基于内容哈希的词库热更新（免重启窗口）与伴侣自动退让协议（检测到外部整页汉化插件时让出 DOM 翻译仅保留通知汉化）：`plugins/i18n-cdp/payload.js`、`plugins/i18n-cdp/cdp-watcher.js`
   - 测试模式隔离护栏（禁止写入非临时路径与探测真实用户 CDP）：`kernel/test-guard.js`
-  - 官方 `~/.gemini/config/hooks.json` `PreToolUse` 安全审批护栏思路（并已按 Antigravity 官方 `hooks.md` 协议重写，严格使用 `"allow" | "deny" | "force_ask"` 与空 stdout 放行）：`plugins/native-guardrails/`
-  - 上下文查看器、模型配额圆环、Token 热力图与多账号 OAuth 切换池核心运行时（MIT，已剔除宿主/通知汉化并作为内置插件统一托管）：`vendor/context-meter/`、`plugins/context-meter/`
 - **已评估后物理剔除的部分**：
   - **内置宿主界面汉化与 macOS 通知汉化（`i18n/`、`live-i18n.js`、`macos-notification-i18n.js`）**：版本滞后于 `i18n-cdp` 自动追更的最新词库且存在双重包裹风险，已物理删除，统一由 `plugins/i18n-cdp/` 负责。
   - **macOS `launchd` 开机常驻自启（`autostart.js`、`host-guard.js`）**：日常直接通过 `Antigravity 中文启动器.app` 随开随启、退出即销毁，常驻后台收益低且多占进程，已移除。
   - **三档托管防幻觉全局规则（`global-rules.js`）**：与个人已有全局规则重叠，已移除。
-  - **旧版非标 `PreToolUse` AutoGuard（`meter-autoguard.js`、`autoguard/`）**：统一由符合官方协议的 `plugins/native-guardrails/` 接管，已移除。
+  - **内置 Context Meter 插件及运行时（`vendor/context-meter/`、`plugins/context-meter/`）**：已于 `2026-12-08` 评估后整体物理移除，上下文与配额遥测交由 Antigravity 原生插件独立承担，启动器聚焦代理、更新与汉化（历史状态目录 `~/Library/Application Support/AntigravityContextMeter/` 与独立原生插件 `antigravity-context-monitor` 相互独立，不自动清理用户数据目录）。
+  - **`PreToolUse` AutoGuard 与 `native-guardrails` 插件（`meter-autoguard.js`、`autoguard/`、`plugins/native-guardrails/`）**：已于 `2026-12-10` 评估后整体物理移除。实测正则是命令层校验，对工作区内含链式符号或通配符的正常清理产生高摩擦、其 `force_ask` 会覆盖原生 `Allow` 白名单、难以拦截脚本/重命名绕过且用户级 Hook 为 fail-open，同时在启动器内向 `~/.gemini/config/hooks.json` 写入硬编码路径属于职责越层；现改由 Antigravity 原生 Permissions（`Auto` 终端沙箱或 `Turbo` + `Deny / Ask`）配合全局 `/usr/bin/trash` 软删除规则替代。
+
+---
+
+## 4. obsidian-prism（生态共存与协议边界存档）
+
+- **仓库**：https://github.com/RMvdesi/obsidian-prism
+- **许可证**：`GPL-3.0-only` + 强制 `NOTICE`
+- **参考与边界说明**：
+  - **零代码复用**：由于该仓库采用强传染性 `GPL-3.0-only` 协议，本项目未复制或搬运其任何源码（若未来确有单项前端能力需求，应直接追溯对应的 MIT 协议独立上游而非复用 GPL 代码）。
+  - **运行态共存互操作**：仅在 `plugins/i18n-cdp/payload.js` 与 `plugins/i18n-cdp/cdp-watcher.js` 中依据公开运行态标记（`__agPrismHostI18n`、`data-ag-prism-host-i18n`、`__agPrismSwarmI18n`、`data-ag-prism-swarm-i18n`）实现了动态伴侣自动退让与恢复探测，确保两个工具同开时不会产生双向 `MutationObserver` 冲突；具体单源锁定配置与 `hostLocalization: "off"` 避坑见 [README.md](./README.md)。

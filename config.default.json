@@ -38,13 +38,6 @@
       "includeAllPluginIframes": false,
       "customDictPath": "~/.config/antigravity-launcher/custom-dict.json",
       "pollIntervalMs": 1500
-    },
-    "context-meter": {
-      "enabled": true,
-      "cdpPort": 9222
-    },
-    "native-guardrails": {
-      "enabled": true
     }
   }
 }
