@@ -3,36 +3,16 @@
 const crypto = require('crypto');
 const fs = require('fs');
 const path = require('path');
-const { USER_CONFIG_DIR, expandHome } = require('../../kernel/config');
+const { expandHome } = require('../../kernel/config');
 const { buildNotificationI18nScript } = require('./notification-i18n');
 const { withCustomizations } = require('./customizations');
 
 const descriptionFiles = ['installed-descriptions.json', 'tool-descriptions.json', 'skill-intros.json', 'plugin-intros.json']
   .map(name => path.join(__dirname, name));
 
-const BUNDLED_VENDOR_DIR = path.join(__dirname, '..', '..', 'vendor', 'antigravity-cn');
-const USER_VENDOR_DIR = path.join(USER_CONFIG_DIR, 'vendor', 'antigravity-cn');
-
+const { BUNDLED_VENDOR_DIR, USER_VENDOR_DIR, CACHE_FILE, resolveVendorDir, getDictVersion, loadVendor } = require('./vendor');
+const { scopeTranslator, createTranslatorScope } = require('./translator-scope');
 const payloadCache = new Map();
-
-function resolveVendorDir() {
-  const required = ['dictionary.js', 'dom-translator.js', 'build-injection.js'];
-  const hasUserVendor = required.every((f) => fs.existsSync(path.join(USER_VENDOR_DIR, f)));
-  if (hasUserVendor) {
-    return { dir: USER_VENDOR_DIR, source: 'user-updated' };
-  }
-  return { dir: BUNDLED_VENDOR_DIR, source: 'bundled' };
-}
-
-function getDictVersion(vendorDir) {
-  try {
-    const pkg = JSON.parse(fs.readFileSync(path.join(vendorDir, 'package.json'), 'utf8'));
-    return pkg.version || 'unknown';
-  } catch (_err) {
-    // Vendor package.json missing or unreadable; report unknown version.
-    return 'unknown';
-  }
-}
 
 function loadCustomDictionary(customDictPath) {
   const resolved = expandHome(customDictPath);
@@ -64,12 +44,13 @@ function safeStatMtime(filePath) {
  * without re-parsing large JS bundles every tick.
  */
 function getDictFingerprint(customDictPath) {
-  const { dir, source } = resolveVendorDir();
+  const { source, revision } = resolveVendorDir();
   const customResolved = expandHome(customDictPath);
   return [
-    source,
-    safeStatMtime(path.join(dir, 'dictionary.js')),
-    safeStatMtime(path.join(dir, 'dom-translator.js')),
+    source, revision,
+    safeStatMtime(path.join(USER_VENDOR_DIR, CACHE_FILE)),
+    ...['dictionary.js', 'dom-translator.js', 'build-injection.js', 'package.json']
+      .map(file => safeStatMtime(path.join(BUNDLED_VENDOR_DIR, file))),
     ...descriptionFiles.map(safeStatMtime),
     safeStatMtime(customResolved)
   ].join('|');
@@ -114,103 +95,56 @@ const EXTERNAL_I18N_DETECT_EXPR = `(function (_win) {
   );
 })`;
 
-/**
- * Wrap the upstream DOM translator with:
- * - Content hash identity (`window.__agyI18nPayloadHash`)
- * - Hot-update hook (`window.__AGY_I18N_HOT_UPDATE__`) that disconnects prior MutationObservers
- *   and re-initializes the new dictionary in place without restarting Antigravity
- * - Dynamic Companion Auto-Yield that disconnects prior MutationObservers if an external i18n
- *   runtime (e.g. Obsidian Prism host-i18n / swarm-i18n) activates before or after initial mount
- * - Optional zero-DOM-scan macOS notification localization runtime
- */
-function wrapWithHotUpdateAndNotification(
-  rawTranslatorCode,
-  meta,
-  translateNotifications,
-  companionAutoYield
-) {
-  const notifScript = translateNotifications !== false ? buildNotificationI18nScript() : '';
-  const yieldFlag = companionAutoYield !== false ? 'true' : 'false';
-  return `(function () {
-  var _win = typeof window !== 'undefined' ? window : (typeof globalThis !== 'undefined' ? globalThis : null);
-  var _nextHash = ${JSON.stringify(meta.hash)};
-  var _nextVersion = ${JSON.stringify(meta.version)};
-  var _autoYield = ${yieldFlag};
-
-  if (_win) {
-    function _disconnectAgyObservers() {
-      if (Array.isArray(_win.__agyI18nObservers)) {
-        for (var i = 0; i < _win.__agyI18nObservers.length; i++) {
-          try { _win.__agyI18nObservers[i].disconnect(); } catch (_discErr) { /* Observer already disconnected. */ }
-        }
-      }
-      _win.__agyI18nObservers = [];
-      _win.__agyDomTranslatorInitialized = false;
-    }
-
-    // Companion Auto-Yield protocol: if another full-page i18n runtime (e.g. Obsidian Prism /
-    // Context Viewer) is active, yield DOM translation (and disconnect any previously mounted
-    // observers) to avoid fighting MutationObservers, while keeping zero-DOM macOS notification
-    // localization active below.
-    var _externalI18nActive = (${EXTERNAL_I18N_DETECT_EXPR})(_win);
-    if (_autoYield && _externalI18nActive) {
-      if (_win.__agyDomTranslatorInitialized || (Array.isArray(_win.__agyI18nObservers) && _win.__agyI18nObservers.length > 0)) {
-        _disconnectAgyObservers();
-      }
-      if (_win.__agyI18nPayloadHash === _nextHash && _win.__AGY_LAUNCHER_I18N_STATUS__ && _win.__AGY_LAUNCHER_I18N_STATUS__.mode === 'companion-yielded') {
-        return { init: true, hotUpdated: false, mode: 'companion-yielded', hash: _nextHash, version: _nextVersion };
-      }
-      _win.__agyI18nPayloadHash = _nextHash;
-      _win.__agyI18nVersion = _nextVersion;
-      _win.__AGY_LAUNCHER_I18N_STATUS__ = {
-        mode: 'companion-yielded',
-        reason: 'external-i18n-detected',
-        hash: _nextHash,
-        version: _nextVersion
-      };
-      return _win.__AGY_LAUNCHER_I18N_STATUS__;
-    }
-
-    if (_win.__agyI18nPayloadHash === _nextHash && _win.__agyDomTranslatorInitialized) {
-      return { init: true, hotUpdated: false, hash: _nextHash, version: _nextVersion };
-    }
-
-    if (_win.__agyDomTranslatorInitialized) {
-      _disconnectAgyObservers();
-    }
-
-    _win.__agyI18nObservers = [];
-    var _OrigMO = typeof _win.MutationObserver === 'function' ? _win.MutationObserver : null;
-    if (_OrigMO) {
-      _win.MutationObserver = function (cb) {
-        var obs = new _OrigMO(cb);
-        _win.__agyI18nObservers.push(obs);
-        return obs;
-      };
-      _win.MutationObserver.prototype = _OrigMO.prototype;
-    }
-    try {
-      ${rawTranslatorCode}
-    } finally {
-      if (_OrigMO) _win.MutationObserver = _OrigMO;
-    }
-
-    _win.__agyI18nPayloadHash = _nextHash;
-    _win.__agyI18nVersion = _nextVersion;
-    _win.__AGY_LAUNCHER_I18N_STATUS__ = {
-      mode: 'full',
-      hash: _nextHash,
-      version: _nextVersion
-    };
-    _win.__AGY_I18N_HOT_UPDATE__ = function (candidateHash) {
-      if (_win.__agyI18nPayloadHash === candidateHash) {
-        return { hotUpdated: false, upToDate: true, hash: _nextHash };
-      }
-      return { hotUpdated: true, upToDate: false, previousHash: _win.__agyI18nPayloadHash };
-    };
+// Both the watcher and injected script consult the application's live message
+// catalogue. System locale and the availability of zh-CN resources are insufficient.
+function nativeChineseActive(win) {
+  try {
+    const i18n = win?.chrome?.i18n;
+    return /^zh-(?:CN|Hans(?:-CN)?)$/i.test(i18n?.getUILanguage?.()) &&
+      ['5404815407260756566', '4056908190948537012'].some(id => /[\u4e00-\u9fff]/.test(i18n.getMessage(id)));
+  } catch (_err) {
+    // The app can still be initializing the language service.
+    return false;
   }
-})();
-${notifScript}`;
+}
+const NATIVE_ZH_DETECT_EXPR = '(' + nativeChineseActive.toString() + ')';
+
+function wrapWithHotUpdateAndNotification(rawTranslatorCode, meta, translateNotifications, companionAutoYield) {
+  const notifScript = translateNotifications ? buildNotificationI18nScript() : '';
+  return `(function () {
+    const win = window;
+    const hash = ${JSON.stringify(meta.hash)};
+    const version = ${JSON.stringify(meta.version)};
+    const nativeZh = (${NATIVE_ZH_DETECT_EXPR})(win);
+    const yielded = ${companionAutoYield} && (${EXTERNAL_I18N_DETECT_EXPR})(win);
+    const mode = yielded ? 'companion-yielded' : nativeZh ? 'native-zh' : 'full';
+    const previous = win.__AGY_LAUNCHER_I18N_STATUS__;
+    if (previous?.hash === hash && previous.mode === mode && win.__agyI18nPayloadHash === hash) return;
+    if (win.__agyDisposeTranslation) win.__agyDisposeTranslation();
+    else for (const obs of win.__agyI18nObservers || []) obs.disconnect();
+    win.__agyDomTranslatorInitialized = false;
+    win.__agyI18nPayloadHash = '';
+    win.__AGY_LAUNCHER_I18N_STATUS__ = null;
+    const scope = (${createTranslatorScope})(win);
+    win.__agyDisposeTranslation = scope.dispose;
+    try {
+      if (!yielded) scope.run(() => {
+        const { MutationObserver, setTimeout, clearTimeout, queueMicrotask, requestIdleCallback } = scope;
+        ${rawTranslatorCode}
+      });
+      ${notifScript}
+    } catch (err) {
+      scope.dispose();
+      delete win.__agyDisposeTranslation;
+      throw err;
+    }
+    win.__agyI18nPayloadHash = hash;
+    win.__agyI18nVersion = version;
+    win.__AGY_LAUNCHER_I18N_STATUS__ = { mode, hash, version };
+    win.__AGY_I18N_HOT_UPDATE__ = candidate => candidate === hash
+      ? { hotUpdated: false, upToDate: true, hash }
+      : { hotUpdated: true, upToDate: false, previousHash: hash };
+  })();`;
 }
 
 function buildInjectionPayload(options = {}) {
@@ -221,14 +155,8 @@ function buildInjectionPayload(options = {}) {
     return payloadCache.get(fingerprint);
   }
 
-  const { dir, source } = resolveVendorDir();
-  const buildPath = path.join(dir, 'build-injection.js');
-  const dictPath = path.join(dir, 'dictionary.js');
-
-  delete require.cache[require.resolve(buildPath)];
-  delete require.cache[require.resolve(dictPath)];
-
-  const { buildDomTranslatorInjection, dictionary, coreWords } = require(buildPath);
+  const { dir, source, revision } = resolveVendorDir();
+  const { buildDomTranslatorInjection, dictionary, coreWords } = loadVendor(dir);
   const customDict = loadCustomDictionary(options.customDictPath);
   const mergedDict = Object.keys(customDict).length > 0 ? { ...dictionary, ...customDict } : dictionary;
 
@@ -239,12 +167,13 @@ function buildInjectionPayload(options = {}) {
     if (Object.hasOwn(intros, key)) intros[key] = customDict[key];
   }
   const rawTranslator = withCustomizations(
-    buildDomTranslatorInjection(mergedDict, coreWords), descriptions, tools, intros
+    scopeTranslator(buildDomTranslatorInjection(mergedDict, coreWords)), descriptions, tools, intros, true
   );
   const version = getDictVersion(dir);
   const hash = crypto
     .createHash('sha256')
-    .update(rawTranslator, 'utf8')
+    .update(revision).update(rawTranslator, 'utf8')
+    .update(createTranslatorScope.toString()).update(NATIVE_ZH_DETECT_EXPR).update(buildNotificationI18nScript())
     .update(`|notif:${translateNotifications ? 1 : 0}|yield:${companionAutoYield ? 1 : 0}`, 'utf8')
     .digest('hex')
     .slice(0, 12);
@@ -261,6 +190,7 @@ function buildInjectionPayload(options = {}) {
     hash,
     version,
     source,
+    revision,
     vendorDir: dir,
     entryCount: Object.keys(mergedDict).length,
     customEntryCount: Object.keys(customDict).length,
@@ -277,6 +207,7 @@ module.exports = {
   BUNDLED_VENDOR_DIR,
   USER_VENDOR_DIR,
   EXTERNAL_I18N_DETECT_EXPR,
+  NATIVE_ZH_DETECT_EXPR,
   resolveVendorDir,
   getDictVersion,
   loadCustomDictionary,

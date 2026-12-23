@@ -13,6 +13,11 @@ const CLI_MANIFEST_BASE_URL =
 const GETTING_STARTED_URL = 'https://antigravity.google/docs/getting-started.md';
 const DOWNLOAD_PAGE_URL = 'https://antigravity.google/download';
 const CHANGELOG_URL = 'https://antigravity.google/docs/changelog.md';
+const STABLE_VERSION = /^\d+\.\d+\.\d+$/;
+const GOOGLE_APP_REQUIREMENT = 'anchor apple generic and identifier "com.google.antigravity" ' +
+  'and certificate 1[field.1.2.840.113635.100.6.2.6] exists ' +
+  'and certificate leaf[field.1.2.840.113635.100.6.1.13] exists ' +
+  'and certificate leaf[subject.OU] = "EQHXZ8M8AV"';
 
 function readUpdateState() {
   try {
@@ -65,7 +70,7 @@ function getLocalCliVersion(agyPath) {
   try {
     const out = execFileSync(agyPath, ['--version'], { encoding: 'utf8', timeout: 5000 }).trim();
     const m = out.match(/(\d+\.\d+\.\d+)/);
-    return m ? m[1] : out;
+    return m ? m[1] : null;
   } catch (_err) {
     // CLI invocation failed; version unknown.
     return null;
@@ -90,7 +95,7 @@ function parseCliManifestJson(rawJson) {
   try {
     const parsed = JSON.parse(rawJson);
     const ver = parsed && typeof parsed.version === 'string' ? parsed.version.trim().replace(/^v/i, '') : '';
-    if (!/^\d+\.\d+\.\d+/.test(ver)) return null;
+    if (!STABLE_VERSION.test(ver)) return null;
     return {
       version: ver,
       url: typeof parsed.url === 'string' ? parsed.url : null,
@@ -134,6 +139,34 @@ function parseCliVersionFromChangelog(mdText) {
   return m ? m[1] : null;
 }
 
+function updateStatus(installed, local, remote, source) {
+  if (!installed) return 'not-installed';
+  if (!STABLE_VERSION.test(local)) return 'unknown-local';
+  if (!remote) return 'check-failed';
+  const cmp = compareVersions(remote, local);
+  if (cmp < 0) return 'source-behind';
+  // The CLI changelog can lag several releases behind the platform manifest.
+  if (source === 'changelog-fallback') return 'fallback';
+  return cmp > 0 ? 'update-available' : 'up-to-date';
+}
+
+function formatUpdateStatus({ status, localVersion, remoteVersion, source }) {
+  const labels = {
+    'not-installed': '未安装',
+    'unknown-local': '无法读取本地版本',
+    'check-failed': '查询失败，无法确认最新版本',
+    'source-behind': '来源版本低于本地，无法确认最新版本',
+    fallback: '主清单不可用，备用信息仅供参考',
+    'up-to-date': '已是最新',
+    'update-available': '有新版本'
+  };
+  const local = localVersion ? `本地 v${localVersion}` : '本地版本未知';
+  const remote = remoteVersion ? `v${remoteVersion}` : '未知';
+  const origin = source === 'changelog-fallback' ? '备用更新日志' : '官方来源';
+  return `${status === 'not-installed' ? '未安装' : local} → ${origin} ${remote}` +
+    (status === 'not-installed' ? '' : `（${labels[status]}）`);
+}
+
 function checkAppUpdates({ appPath, downloadsDir, proxyInfo }) {
   const proxyUrl = proxyInfo
     ? proxyInfo.httpsProxy || proxyInfo.httpProxy || proxyInfo.allProxy || ''
@@ -149,7 +182,10 @@ function checkAppUpdates({ appPath, downloadsDir, proxyInfo }) {
       const pageText = fetchText(docUrl, proxyUrl, 10);
       const parsed = parseDesktopDmgFromMarkdown(pageText);
       if (parsed.remoteVersion && parsed.dmgUrl) {
-        desktopRemote = parsed;
+        desktopRemote = {
+          ...parsed,
+          source: docUrl === GETTING_STARTED_URL ? 'getting-started' : 'download-page'
+        };
         break;
       }
     } catch (_docErr) {
@@ -188,17 +224,17 @@ function checkAppUpdates({ appPath, downloadsDir, proxyInfo }) {
     ? path.join(resolvedDownloadsDir, `Antigravity-${desktopRemote.remoteVersion}.dmg`)
     : null;
 
+  const desktopStatus = updateStatus(fs.existsSync(appPath), localDesktopVersion, desktopRemote.remoteVersion);
+  const cliStatus = updateStatus(agyPath, localCliVersion, remoteCliVersion, cliSource);
   return {
     desktop: {
       appPath,
       localVersion: localDesktopVersion,
       remoteVersion: desktopRemote.remoteVersion,
       dmgUrl: desktopRemote.dmgUrl,
-      hasUpdate: Boolean(
-        localDesktopVersion &&
-          desktopRemote.remoteVersion &&
-          compareVersions(desktopRemote.remoteVersion, localDesktopVersion) > 0
-      ),
+      source: desktopRemote.source || null,
+      status: desktopStatus,
+      hasUpdate: desktopStatus === 'update-available',
       downloadedDmgPath:
         expectedDmgPath && fs.existsSync(expectedDmgPath) ? expectedDmgPath : null,
       expectedDmgPath
@@ -208,20 +244,19 @@ function checkAppUpdates({ appPath, downloadsDir, proxyInfo }) {
       localVersion: localCliVersion,
       remoteVersion: remoteCliVersion,
       source: cliSource,
-      hasUpdate: Boolean(
-        agyPath &&
-          localCliVersion &&
-          remoteCliVersion &&
-          compareVersions(remoteCliVersion, localCliVersion) > 0
-      )
+      status: cliStatus,
+      hasUpdate: cliStatus === 'update-available'
     }
   };
 }
 
-function updateAgyCli(agyPath, proxyInfo) {
+function updateAgyCli(agyPath, proxyInfo, expectedVersion) {
   if (!agyPath || !fs.existsSync(agyPath)) {
     throw new Error('未找到 agy CLI 可执行文件');
   }
+  const before = getLocalCliVersion(agyPath);
+  if (!before || !STABLE_VERSION.test(expectedVersion)) throw new Error('无法确认 agy CLI 版本');
+  if (compareVersions(before, expectedVersion) >= 0) return { skipped: true, newVersion: before };
   const env = { ...process.env, ...(proxyInfo && proxyInfo.env ? proxyInfo.env : {}) };
   const output = execFileSync(agyPath, ['update'], {
     encoding: 'utf8',
@@ -229,6 +264,9 @@ function updateAgyCli(agyPath, proxyInfo) {
     timeout: 120000
   });
   const newVersion = getLocalCliVersion(agyPath);
+  if (!newVersion || compareVersions(newVersion, expectedVersion) < 0) {
+    throw new Error(`agy CLI 更新后版本不符，预期至少 v${expectedVersion}，实际为 ${newVersion || '未知'}`);
+  }
   return { output: output.trim(), newVersion };
 }
 
@@ -261,15 +299,32 @@ function downloadDesktopDmg(dmgUrl, version, downloadsDir, proxyInfo) {
   }
 }
 
-/**
- * Mount official DMG read-only, verify Google code signature, and atomically swap /Applications/Antigravity.app.
- */
-function installDesktopDmg(dmgPath, appPath) {
+function verifyDesktopApp(appPath, expectedVersion) {
+  if (!fs.lstatSync(appPath).isDirectory()) throw new Error('安装包中的应用目录无效');
+  execFileSync('/usr/bin/codesign',
+    ['--verify', '--deep', '--strict', '-R=' + GOOGLE_APP_REQUIREMENT, appPath],
+    { stdio: 'pipe', timeout: 60000 }
+  );
+  if (getLocalDesktopVersion(appPath) !== expectedVersion) {
+    throw new Error(`安装包版本与预期版本 v${expectedVersion} 不符`);
+  }
+}
+
+function requireNewerVersion(appPath, expectedVersion) {
+  const current = getLocalDesktopVersion(appPath);
+  if (!STABLE_VERSION.test(current) || !STABLE_VERSION.test(expectedVersion) ||
+      compareVersions(expectedVersion, current) <= 0) {
+    throw new Error('无法确认安装包高于本地版本，已取消替换');
+  }
+}
+
+// Verify and stage before requesting quit. Squirrel can race the download or finish during quit.
+async function installDesktopDmg(dmgPath, appPath, expectedVersion, ensureClosed) {
   if (!dmgPath || !fs.existsSync(dmgPath)) {
     throw new Error(`DMG 文件不存在: ${dmgPath}`);
   }
+  requireNewerVersion(appPath, expectedVersion);
   const mountPoint = fs.mkdtempSync(path.join(os.tmpdir(), 'agy-dmg-mount-'));
-  const backupAppPath = `${appPath}.prev-${Date.now()}`;
   let mounted = false;
 
   try {
@@ -279,40 +334,31 @@ function installDesktopDmg(dmgPath, appPath) {
       { stdio: 'pipe', timeout: 60000 }
     );
     mounted = true;
-
     const srcApp = path.join(mountPoint, 'Antigravity.app');
-    if (!fs.existsSync(srcApp)) {
-      throw new Error('DMG 中未找到 Antigravity.app');
-    }
+    verifyDesktopApp(srcApp, expectedVersion);
 
-    // Verify official Apple/Google code signature before touching /Applications
-    execFileSync('/usr/bin/codesign', ['--verify', '--deep', '--strict', srcApp], {
-      stdio: 'pipe',
-      timeout: 60000
-    });
-
-    const newVersion = getLocalDesktopVersion(srcApp);
-
-    // Stage copy next to appPath, then atomically swap
-    const stagingApp = `${appPath}.new-${Date.now()}`;
+    const stage = fs.mkdtempSync(path.join(path.dirname(appPath), '.agy-update-'));
+    const stagingApp = path.join(stage, 'Antigravity.app');
+    const backupApp = path.join(stage, 'previous.app');
     try {
       execFileSync('/usr/bin/ditto', [srcApp, stagingApp], { stdio: 'pipe', timeout: 120000 });
-      if (fs.existsSync(appPath)) {
-        fs.renameSync(appPath, backupAppPath);
+      verifyDesktopApp(stagingApp, expectedVersion);
+      requireNewerVersion(appPath, expectedVersion);
+      if (!await ensureClosed()) return { pending: true };
+      requireNewerVersion(appPath, expectedVersion);
+      fs.renameSync(appPath, backupApp);
+      try {
+        fs.renameSync(stagingApp, appPath);
+      } catch (err) {
+        if (!fs.existsSync(appPath)) fs.renameSync(backupApp, appPath);
+        throw err;
       }
-      fs.renameSync(stagingApp, appPath);
-      if (fs.existsSync(backupAppPath)) {
-        fs.rmSync(backupAppPath, { recursive: true, force: true });
-      }
-    } catch (swapErr) {
-      if (fs.existsSync(stagingApp)) fs.rmSync(stagingApp, { recursive: true, force: true });
-      if (!fs.existsSync(appPath) && fs.existsSync(backupAppPath)) {
-        fs.renameSync(backupAppPath, appPath);
-      }
-      throw swapErr;
+      fs.rmSync(backupApp, { recursive: true, force: true });
+      return { installedVersion: expectedVersion };
+    } finally {
+      // Leave the backup intact if the rollback itself failed.
+      if (!fs.existsSync(backupApp)) fs.rmSync(stage, { recursive: true, force: true });
     }
-
-    return { installedVersion: newVersion };
   } finally {
     if (mounted) {
       try {
@@ -325,9 +371,9 @@ function installDesktopDmg(dmgPath, appPath) {
       }
     }
     try {
-      fs.rmSync(mountPoint, { recursive: true, force: true });
+      fs.rmdirSync(mountPoint);
     } catch (_rmErr) {
-      // Best-effort temporary mountpoint cleanup.
+      // Never recurse into a still-mounted disk.
     }
   }
 }
@@ -345,6 +391,7 @@ module.exports = {
   parseDesktopDmgFromMarkdown,
   parseCliVersionFromChangelog,
   checkAppUpdates,
+  formatUpdateStatus,
   updateAgyCli,
   downloadDesktopDmg,
   installDesktopDmg

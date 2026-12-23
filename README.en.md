@@ -9,10 +9,10 @@
 A lightweight macOS launcher for Google Antigravity · Inspired by [DeepSeek Harness](https://github.com/deepseek-ai/deepseek-harness)'s Everything-as-a-Plugin philosophy
 
 <p>
-  <img src="https://img.shields.io/badge/macOS-12%2B-000000?style=flat-square&logo=apple&logoColor=white" alt="macOS 12+" />
+  <img src="https://img.shields.io/badge/macOS-13%2B-000000?style=flat-square&logo=apple&logoColor=white" alt="macOS 13+" />
   <img src="https://img.shields.io/badge/Node.js-%E2%89%A522-339933?style=flat-square&logo=nodedotjs&logoColor=white" alt="Node.js >= 22" />
   <img src="https://img.shields.io/badge/Dependencies-0-0ea5e9?style=flat-square" alt="Zero Dependencies" />
-  <img src="https://img.shields.io/badge/Version-v2.3.0-6366f1?style=flat-square" alt="Version v2.3.0" />
+  <img src="https://img.shields.io/badge/Version-v2.4.0-6366f1?style=flat-square" alt="Version v2.4.0" />
   <a href="./LICENSE"><img src="https://img.shields.io/badge/License-MIT-f59e0b?style=flat-square" alt="MIT License" /></a>
 </p>
 
@@ -49,8 +49,12 @@ Built on an "Everything-as-a-Plugin" microkernel, the launcher ships with 3 buil
 | Plugin | Version | Priority | Capabilities |
 | :--- | :---: | :---: | :--- |
 | **`proxy`** | `v2.1.0` | `10` | Supports `auto` / `fixed` / `off` modes. Reads macOS system proxies (HTTP/HTTPS/SOCKS5 & bypass list) via `scutil --proxy` by default, falls back to configured defaults, and injects both proxy env vars and Chromium proxy flags. |
-| **`app-updater`** | `v1.1.0` | `15` | Throttled background checks (default 6h) against the official manifest to keep `agy` CLI up to date. Desktop updates stay on official `Squirrel.Mac` by default; manual `update-app --apply` downloads the official DMG, verifies Google's code signature (`codesign --verify --deep --strict`), and performs an atomic swap. |
-| **`i18n-cdp`** | `v2.1.0` | `30` | Injects [Antigravity-Chinese-Localization](https://github.com/antigravity-cn-community/Antigravity-Chinese-Localization) dictionaries and DOM engine over local CDP. Includes bundled fallback dictionary (`v2.35.2`), background dictionary updates, `custom-dict.json` overrides, hot-reload without restarting windows, macOS native notification translation, seamless re-attach after self-restarts, and automatic yield to companion localization tools. |
+| **`app-updater`** | `v1.2.0` | `15` | Throttled background checks (default 6h) against the official manifest to keep `agy` CLI up to date. Desktop updates stay on official `Squirrel.Mac` by default; manual `update-app --apply` downloads the official DMG, checks the Google signing identity, app identifier and target version before requesting quit, then stages a replacement with rollback support. |
+| **`i18n-cdp`** | `v2.4.0` | `30` | Injects [Antigravity-Chinese-Localization](https://github.com/antigravity-cn-community/Antigravity-Chinese-Localization) dictionaries and DOM engine over local CDP. Includes bundled fallback dictionary (`v2.42.0`), background dictionary updates, `custom-dict.json` overrides, hot-reload without restarting windows, macOS native notification translation, seamless re-attach after self-restarts, and automatic yield to companion localization tools. |
+
+**v2.4.0 on Antigravity 2.43.0** — When the app reports an active Simplified Chinese catalogue, the launcher limits translation to extension descriptions, MCP tools, slash suggestions, read-only previews and notifications. Other clients keep the full translator. CSV and TSV data, local web pages and embedded file previews are excluded. The watcher confirms each injection in the current document.
+
+Dictionary updates compare file revisions even if the version is unchanged. Only validated text entries are imported. Engine code ships with the launcher. Quit Antigravity and reopen it through the launcher once after upgrading to replace the old watcher.
 
 > [!NOTE]
 > **Installed Skills, Plugins & MCP Localization**: `i18n-cdp` ships offline translations for installed plugin/skill summaries, sample prompts, read-only previews, MCP tool descriptions, and `/` slash-command descriptions. It never modifies `SKILL.md`, manifests, MCP configs, or chat messages, and preserves original command names and prompts.
@@ -75,7 +79,7 @@ flowchart LR
 
 ### Prerequisites
 
-- **OS**: macOS 12+
+- **OS**: macOS 13+ for Antigravity 2.43.0 (the launcher itself declares macOS 12+)
 - **Client**: Official `/Applications/Antigravity.app` installed
 - **Runtime**: Node.js ≥ 22 (the `.app` wrapper automatically discovers Node ≥ 22 from Homebrew, fnm, nvm, volta, asdf, mise, or `PATH`)
 
@@ -137,7 +141,7 @@ Example (fixed proxy + disable dictionary auto-check on launch):
 | `launcher.jsonl` / `launcher.previous.jsonl` | Bounded rotating logs with automatic redaction (tokens, proxy passwords, emails) |
 | `crash-reports/` | Fatal error diagnostic reports |
 | `locks/` | Atomic file locks for update and dictionary jobs |
-| `vendor/antigravity-cn/` | Online-updated localization dictionary (takes precedence over bundled fallback) |
+| `vendor/antigravity-cn/dictionary-v24.json` | The newer valid data snapshot takes precedence over bundled entries. Legacy JS caches are ignored. |
 | `custom-dict.json` | Optional user custom translation overrides (JSON object) |
 | `state/` & `downloads/` | Throttle timestamps, self-restart cooldown state, and DMG download cache |
 | `plugins/` | Directory for user-supplied custom plugins |
@@ -218,7 +222,7 @@ node --no-warnings bin/launcher.js update-app
 node --no-warnings bin/launcher.js update-app --json
 node --no-warnings bin/launcher.js update-app --apply
 
-# Update localization dictionary online (--check-only compares remote version first)
+# Update localization dictionary online (--check-only compares revisions without installing)
 node --no-warnings bin/launcher.js update-dict
 node --no-warnings bin/launcher.js update-dict --check-only
 
@@ -255,6 +259,7 @@ antigravity-launcher/
 │   └── i18n-cdp/                    # Signature-safe CDP localization & notification i18n
 ├── vendor/antigravity-cn/           # Bundled fallback dictionary & DOM translator (MIT)
 ├── tests/
+│   ├── *-v24.js                     # v2.4 compatibility and update tests
 │   ├── customizations.js            # Installed extension dictionary tests
 │   ├── run-gates.js                 # Static architecture gates
 │   └── run-tests.js                 # Unit test suite

@@ -51,19 +51,20 @@ async function main() {
       try {
         const res = await runUpdateDict({
           proxyInfo,
-          customDictPath: pluginCfg.customDictPath,
-          quiet: true,
-          force: false
+          quiet: true
         });
+        if (res.enginePending) log('INFO', '上游翻译脚本有变化，等待审核，继续使用内置引擎。');
         if (res.updated) {
           log('INFO', `后台自动更新词库成功: v${res.version} (${res.entryCount} 条)`);
-          writeState({ ...readState(), lastCheckedAt: now, lastUpdatedVersion: res.version, lastUpdatedAt: now });
+          writeState({ ...readState(), lastCheckedAt: now, lastUpdatedVersion: res.version, lastUpdatedRevision: res.revision, lastUpdatedAt: now });
           showMacNotification(
             `汉化词库已自动更新至 v${res.version}（${res.entryCount} 条），守护进程将自动热更新生效`,
             '词库自动更新'
           );
+        } else if (res.stale) {
+          log('WARN', '上游修订滞后，保留当前词库。');
         } else {
-          log('INFO', `后台词库检查完成：当前已是最新 (v${res.localVersion})`);
+          log('INFO', `后台词库检查完成：词库数据已是最新 (v${res.localVersion})`);
         }
       } catch (err) {
         log('WARN', `后台自动检查词库失败（已忽略，不影响使用）: ${err.message}`);

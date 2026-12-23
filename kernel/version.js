@@ -1,6 +1,6 @@
 'use strict';
 
-const LAUNCHER_VERSION = '2.3.0';
+const LAUNCHER_VERSION = '2.4.0';
 
 function parseSemver(ver) {
   const m = String(ver || '').trim().match(/^v?(\d+)\.(\d+)\.(\d+)/);

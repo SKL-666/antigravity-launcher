@@ -168,6 +168,7 @@ module.exports = {
       companionAutoYield: ctx.pluginConfig.companionAutoYield !== false,
       includeAllPluginIframes: ctx.pluginConfig.includeAllPluginIframes === true,
       dictVersion: built.version,
+      dictRevision: built.revision,
       dictSource: built.source,
       payloadHash: built.hash,
       dictEntries: built.entryCount,
@@ -184,8 +185,7 @@ module.exports = {
     const locked = await ctx.lock.withLock('dict-update', { staleMs: 5 * 60 * 1000 }, () =>
       runUpdateDict({
         proxyInfo,
-        customDictPath: ctx.pluginConfig.customDictPath,
-        force: !checkOnly
+        checkOnly
       })
     );
     if (locked.kind === 'busy') {

@@ -9,6 +9,8 @@ const path = require('path');
  */
 function redactDiagnosticText(value) {
   let str = String(value ?? '');
+  // Hub URLs may carry a one-time bootstrap token anywhere in the fragment.
+  str = str.replace(/([#?&]t=)[^&\s"'<>]+/gi, '$1[REDACTED]');
   str = str.replace(
     /\b(authorization|bearer|x-antigravity-csrf-token|x-codeium-csrf-token|csrf[_-]?token|access[_-]?token|refresh[_-]?token|id[_-]?token|api[_-]?key|token|cookie|password|passwd|secret)\s*([:=]\s*)(?:Bearer\s+)?[^\s,;'"`}\]]+/gi,
     '$1$2[REDACTED]'

@@ -3,6 +3,7 @@ set -euo pipefail
 
 PROJECT_DIR="$(cd "$(dirname "$0")/.." && pwd)"
 APP_NAME="Antigravity 中文启动器.app"
+VERSION="$(node -p "require(process.argv[1]).LAUNCHER_VERSION" "$PROJECT_DIR/kernel/version.js")"
 APP_DIR="$PROJECT_DIR/$APP_NAME"
 CONTENTS_DIR="$APP_DIR/Contents"
 MACOS_DIR="$CONTENTS_DIR/MacOS"
@@ -15,7 +16,8 @@ mkdir -p "$MACOS_DIR" "$RESOURCES_DIR/bin"
 # Copy self-contained microkernel + plugins + vendor into Contents/Resources
 cp -R "$PROJECT_DIR/kernel" "$RESOURCES_DIR/kernel"
 cp -R "$PROJECT_DIR/plugins" "$RESOURCES_DIR/plugins"
-cp -R "$PROJECT_DIR/vendor" "$RESOURCES_DIR/vendor"
+mkdir -p "$RESOURCES_DIR/vendor"
+cp -R "$PROJECT_DIR/vendor/antigravity-cn" "$RESOURCES_DIR/vendor/"
 cp "$PROJECT_DIR/bin/launcher.js" "$RESOURCES_DIR/bin/launcher.js"
 cp "$PROJECT_DIR/config.default.json" "$RESOURCES_DIR/config.default.json"
 
@@ -28,7 +30,7 @@ elif [ -f "$SOURCE_ICON" ]; then
   cp "$SOURCE_ICON" "$RESOURCES_DIR/AppIcon.icns"
 fi
 
-cat > "$CONTENTS_DIR/Info.plist" <<'PLIST'
+cat > "$CONTENTS_DIR/Info.plist" <<PLIST
 <?xml version="1.0" encoding="UTF-8"?>
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
 <plist version="1.0">
@@ -40,9 +42,9 @@ cat > "$CONTENTS_DIR/Info.plist" <<'PLIST'
   <key>CFBundleIdentifier</key>
   <string>local.antigravity.cn-launcher</string>
   <key>CFBundleVersion</key>
-  <string>2.3.0</string>
+  <string>${VERSION}</string>
   <key>CFBundleShortVersionString</key>
-  <string>2.3.0</string>
+  <string>${VERSION}</string>
   <key>CFBundlePackageType</key>
   <string>APPL</string>
   <key>CFBundleExecutable</key>
@@ -97,7 +99,6 @@ find_node() {
     candidates+=("$path_node")
   fi
 
-  local fallback=""
   for bin in "${candidates[@]}"; do
     if [ -x "$bin" ]; then
       local ver major
@@ -108,16 +109,9 @@ find_node() {
         echo "$bin"
         return 0
       fi
-      if [ -z "$fallback" ]; then
-        fallback="$bin"
-      fi
     fi
   done
 
-  if [ -n "$fallback" ]; then
-    echo "$fallback"
-    return 0
-  fi
   return 1
 }
 
@@ -132,7 +126,8 @@ EXEC
 
 chmod +x "$MACOS_DIR/AntigravityLauncher"
 if [ -x "/usr/bin/codesign" ]; then
-  /usr/bin/codesign --force --deep --sign - --identifier "local.antigravity.cn-launcher" "$APP_DIR" >/dev/null 2>&1 || true
+  /usr/bin/codesign --force --deep --sign - --identifier "local.antigravity.cn-launcher" "$APP_DIR"
+  /usr/bin/codesign --verify --deep --strict "$APP_DIR"
 fi
 touch "$APP_DIR"
 

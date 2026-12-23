@@ -8,6 +8,10 @@
  */
 
 const NOTIFICATION_TITLE_EXACT = {
+  'Requesting your permission to open site:': '请求打开网站权限：',
+  'Requesting your permission to download from:': '请求从以下网站下载：',
+  'Confirm sensitive action': '确认敏感操作',
+  'Computer app access': '计算机应用访问权限',
   'Requesting your permission in Terminal:': '请求终端操作权限：',
   'Requesting your permission to open URL:': '请求打开链接权限：',
   'The agent has questions for you:': '智能体有多个问题需要您回答：',
@@ -26,6 +30,11 @@ function translateNotificationTitle(title) {
   const prefixMatch = trimmed.match(/^([^\r\n:]{1,40}:\s+)(.+)$/);
   if (prefixMatch && Object.prototype.hasOwnProperty.call(NOTIFICATION_TITLE_EXACT, prefixMatch[2])) {
     return prefixMatch[1] + NOTIFICATION_TITLE_EXACT[prefixMatch[2]];
+  }
+  const workflow = trimmed.match(/^([^\r\n:]{1,40}:\s+)?Workflow (permission|app access|confirmation) \((.+)\):?$/);
+  if (workflow) {
+    const action = { permission: '权限请求', 'app access': '应用访问权限', confirmation: '操作确认' };
+    return (workflow[1] || '') + '工作流' + action[workflow[2]] + '（' + workflow[3] + '）' + (trimmed.endsWith(':') ? '：' : '');
   }
   return title;
 }
@@ -49,6 +58,8 @@ function translateNotificationBody(body) {
   if (/^Click to respond to the question\.?$/i.test(trimmed)) return '点击回复此问题。';
   if (/^The agent is waiting for your input\.?$/i.test(trimmed)) return '智能体正在等待您的输入。';
   if (/^The agent has encountered an internal error\.?$/i.test(trimmed)) return '智能体遇到了内部错误。';
+  if (trimmed === 'Open to review and confirm before the agent continues.') return '请打开并审核确认，智能体随后将继续操作。';
+  if (/^Tool:\s*\S/.test(trimmed)) return trimmed.replace(/^Tool:\s*/, '工具：');
   return body;
 }
 
@@ -76,54 +87,18 @@ function buildNotificationI18nScript() {
   if (typeof window === 'undefined' || window.__agyNotificationI18nHooked) return;
   window.__agyNotificationI18nHooked = true;
 
-  var TITLE_MAP = ${titleMapJson};
-
-  function trTitle(title) {
-    if (typeof title !== 'string') return title;
-    var trimmed = title.trim();
-    if (!trimmed) return title;
-    if (Object.prototype.hasOwnProperty.call(TITLE_MAP, trimmed)) return TITLE_MAP[trimmed];
-    var m = trimmed.match(/^([^\\r\\n:]{1,40}:\\s+)(.+)$/);
-    if (m && Object.prototype.hasOwnProperty.call(TITLE_MAP, m[2])) return m[1] + TITLE_MAP[m[2]];
-    return title;
-  }
-
-  function trBody(body) {
-    if (typeof body !== 'string') return body;
-    var trimmed = body.trim();
-    if (!trimmed) return body;
-    if (/^Agent finished:\\s*([\\s\\S]+)$/i.test(trimmed)) return trimmed.replace(/^Agent finished:\\s*([\\s\\S]+)$/i, '智能体已完成：$1');
-    if (/^Agent finished\\.?$/i.test(trimmed)) return '智能体已完成';
-    if (/^Command:\\s*([\\s\\S]+)$/i.test(trimmed)) return trimmed.replace(/^Command:\\s*([\\s\\S]+)$/i, '命令：$1');
-    if (/^URL:\\s*([\\s\\S]+)$/i.test(trimmed)) return trimmed.replace(/^URL:\\s*([\\s\\S]+)$/i, '链接：$1');
-    if (/^Click to respond to the questions\\.?$/i.test(trimmed)) return '点击回复这些问题。';
-    if (/^Click to respond to the question\\.?$/i.test(trimmed)) return '点击回复此问题。';
-    if (/^The agent is waiting for your input\\.?$/i.test(trimmed)) return '智能体正在等待您的输入。';
-    if (/^The agent has encountered an internal error\\.?$/i.test(trimmed)) return '智能体遇到了内部错误。';
-    return body;
-  }
-
-  function trPayload(payload) {
-    if (!payload || typeof payload !== 'object') return payload;
-    var next = null;
-    if (typeof payload.title === 'string') {
-      var nt = trTitle(payload.title);
-      if (nt !== payload.title) next = Object.assign({}, payload, { title: nt });
-    }
-    if (typeof payload.body === 'string') {
-      var nb = trBody(payload.body);
-      if (nb !== payload.body) next = Object.assign({}, next || payload, { body: nb });
-    }
-    return next || payload;
-  }
+  const NOTIFICATION_TITLE_EXACT = ${titleMapJson};
+  ${translateNotificationTitle}
+  ${translateNotificationBody}
+  ${translateNotificationPayload}
 
   // 1. Wrap Web Notification API
   if (typeof window.Notification === 'function' && !window.Notification.__agyNotifWrapped) {
     var OrigNotification = window.Notification;
     var WrappedNotification = function (title, options) {
-      var nextTitle = trTitle(title);
+      var nextTitle = translateNotificationTitle(title);
       var nextOpts = options && typeof options === 'object' && typeof options.body === 'string'
-        ? Object.assign({}, options, { body: trBody(options.body) })
+        ? Object.assign({}, options, { body: translateNotificationBody(options.body) })
         : options;
       return new OrigNotification(nextTitle, nextOpts);
     };
@@ -204,7 +179,7 @@ function buildNotificationI18nScript() {
     var orig = holder.sendNotification;
     var wrapped = function (payload) {
       var args = Array.prototype.slice.call(arguments);
-      if (args.length > 0) args[0] = trPayload(payload);
+      if (args.length > 0) args[0] = translateNotificationPayload(payload);
       return orig.apply(this, args);
     };
     wrapped.__agyNotifWrapped = true;

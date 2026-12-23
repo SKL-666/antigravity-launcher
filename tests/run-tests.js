@@ -138,7 +138,7 @@ function createMockCdpServer(initialHash = '') {
           receivedMethods.push(msg.method);
           if (msg.method === 'Runtime.evaluate') {
             if (msg.params?.returnByValue) {
-              sendWsText(socket, JSON.stringify({ id: msg.id, result: { result: { type: 'string', value: currentHash } } }));
+              sendWsText(socket, JSON.stringify({ id: msg.id, result: { result: { type: 'object', value: { host: true, hash: currentHash, mode: currentHash ? 'full' : '', nativeZh: false, externalActive: false } } } }));
             } else {
               const hashMatch = String(msg.params?.expression || '').match(/__agyI18nPayloadHash\s*=\s*["']([^"']+)["']/);
               currentHash = hashMatch ? hashMatch[1] : 'legacy';
@@ -156,7 +156,7 @@ function createMockCdpServer(initialHash = '') {
 }
 
 (async () => {
-  console.log('运行 Antigravity 中文启动器 v2.3 全量测试套件...\n');
+  console.log('运行 Antigravity 中文启动器 v2.4 全量测试套件...\n');
 
   await test('P0 原子文件锁：互斥防重入 + 自动接管死进程残留锁', async () => {
     const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'agy-lock-test-'));
@@ -435,7 +435,7 @@ function createMockCdpServer(initialHash = '') {
     await new Promise((r) => mock.server.listen(0, '127.0.0.1', r));
     const port = mock.server.address().port;
     try {
-      const target = { id: 'p1', type: 'page', url: 'app://antigravity/index.html', webSocketDebuggerUrl: `ws://127.0.0.1:${port}/p1` };
+      const target = { id: 'p1', type: 'page', url: 'https://127.0.0.1:54383/', webSocketDebuggerUrl: `ws://127.0.0.1:${port}/p1` };
       const reg = new Map();
       const b1 = { hash: 'hash-v1', payload: 'window.__agyI18nPayloadHash="hash-v1";' };
       const b2 = { hash: 'hash-v2', payload: 'window.__agyI18nPayloadHash="hash-v2";' };
@@ -541,7 +541,7 @@ function createMockCdpServer(initialHash = '') {
 
   await test('v2.3 测试隔离护栏：拦截非临时目录写入与真实用户 CDP 探测', () => {
     assert.strictEqual(isTestMode(), true);
-    const fakeRealHooks = path.join(os.homedir(), '.gemini', 'config', 'hooks.json');
+    const fakeRealHooks = path.join('/Users/agy-test', '.gemini', 'config', 'hooks.json');
     assert.strictEqual(isIsolatedTestPath(fakeRealHooks), false);
     assert.throws(() => assertIsolatedWrite(fakeRealHooks, 'hooks.json'), /测试模式安全拦截/);
 
@@ -807,7 +807,7 @@ function createMockCdpServer(initialHash = '') {
           if (opcode === 0x1) {
             const msg = JSON.parse(data.toString('utf8'));
             if (msg.method === 'Runtime.evaluate' && msg.params?.returnByValue) {
-              sendWsText(socket, JSON.stringify({ id: msg.id, result: { result: { type: 'object', value: probeState } } }));
+              sendWsText(socket, JSON.stringify({ id: msg.id, result: { result: { type: 'object', value: { host: true, nativeZh: false, ...probeState } } } }));
             } else if (msg.method === 'Runtime.evaluate') {
               evals.push(msg.params?.expression || '');
               probeState = {
@@ -1343,6 +1343,14 @@ function createMockCdpServer(initialHash = '') {
       fs.rmSync(tmpWatcher, { recursive: true, force: true });
     }
   });
+
+  const localization = require('./localization-v24');
+  await test('v2.4 表格预览与上下文卡片保护，覆盖可见文本、属性和动态行', localization.preview);
+  await test('v2.4 原生简中与局部补译、语言切换和监听回收', localization.modes);
+  await test('v2.4 权限与工作流通知，保留工具名、网址和工作流名', localization.notifications);
+  await test('v2.4 宿主识别、注入确认与日志脱敏', require('./watcher-v24'));
+  await test('v2.4 词库修订与在线数据更新', require('./dict-v24'));
+  await test('v2.4 应用更新状态及安装包验证', require('./app-updater-v24'));
 
   console.log(`\n共通过 ${passed} 项测试。`);
 })();

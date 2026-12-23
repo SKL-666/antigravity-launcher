@@ -1,8 +1,8 @@
 {
   "id": "app-updater",
   "name": "反重力自动检查与更新",
-  "version": "1.1.0",
-  "description": "自动检查 Antigravity 官方桌面端与 agy CLI 新版本：后台自动更新 CLI、预下载官方签名 DMG，并在下次冷启动前原子安装",
+  "version": "1.2.0",
+  "description": "检查桌面端与 agy CLI 更新，默认只自动升级 CLI。手动或按配置安装 DMG 时校验 Google 签名、应用标识及目标版本。",
   "priority": 15,
   "required": false,
   "platforms": ["darwin"],

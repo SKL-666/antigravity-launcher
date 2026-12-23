@@ -12,7 +12,12 @@ const {
   showMacNotification
 } = require('../../kernel/macos');
 const { shouldBlockLiveCdpInTest } = require('../../kernel/test-guard');
-const { buildInjectionPayload, getDictFingerprint, EXTERNAL_I18N_DETECT_EXPR } = require('./payload');
+const {
+  buildInjectionPayload,
+  getDictFingerprint,
+  EXTERNAL_I18N_DETECT_EXPR,
+  NATIVE_ZH_DETECT_EXPR
+} = require('./payload');
 
 const PID_FILE = path.join(USER_CONFIG_DIR, 'watcher.pid');
 const PORT_FILE = path.join(USER_CONFIG_DIR, 'watcher.port');
@@ -44,34 +49,44 @@ function isAllowedPluginIframeUrl(url, options = {}) {
     Array.isArray(options.pluginIframeAllowlist) && options.pluginIframeAllowlist.length > 0
       ? options.pluginIframeAllowlist
       : DEFAULT_BUILTIN_PLUGIN_PREFIXES;
-  return allowlist.some((prefix) => lower.startsWith(String(prefix || '').trim().toLowerCase()));
+  return allowlist.some((prefix) => {
+    const normalized = String(prefix || '').trim().toLowerCase();
+    return normalized && lower.startsWith(normalized);
+  });
 }
 
+const LOOPBACK = new Set(['127.0.0.1', 'localhost', '[::1]']);
+
 function shouldInjectTarget(target, options = {}) {
-  if (!target || !target.webSocketDebuggerUrl) return false;
-  const type = target.type || '';
-  if (!['page', 'iframe', 'webview'].includes(type)) return false;
-
-  const url = String(target.url || '');
-  if (!url) return false;
-  if (url.startsWith('devtools://') || url.startsWith('chrome://')) return false;
-
-  if (url.toLowerCase().startsWith('plugin://')) {
-    return isAllowedPluginIframeUrl(url, options);
+  if (!target || !['page', 'iframe', 'webview'].includes(target.type)) return false;
+  try {
+    const ws = new URL(target.webSocketDebuggerUrl);
+    if (ws.protocol !== 'ws:' || !LOOPBACK.has(ws.hostname) || ws.username || ws.password) return false;
+    if (options.cdpPort && Number(ws.port || 80) !== Number(options.cdpPort)) return false;
+    const url = new URL(target.url);
+    if (url.username || url.password) return false;
+    if (url.protocol === 'plugin:') return isAllowedPluginIframeUrl(url.href, options);
+    // Embedded browser pages, HTML/SVG previews and subframes are not Hub windows.
+    return target.type === 'page' && (
+      (['http:', 'https:'].includes(url.protocol) && LOOPBACK.has(url.hostname)) ||
+      (url.protocol === 'app:' && url.hostname === 'antigravity')
+    );
+  } catch (_err) {
+    // Incomplete metadata during navigation is retried on the next poll.
+    return false;
   }
+}
 
-  if (url.startsWith('http://') || url.startsWith('https://')) {
-    try {
-      const parsed = new URL(url);
-      const host = parsed.hostname;
-      return host === '127.0.0.1' || host === 'localhost' || host === '::1' || host === '[::1]';
-    } catch (_err) {
-      // Unparseable target URL; exclude from injection.
-      return false;
-    }
-  }
-
-  return true;
+// Recheck inside Runtime.evaluate to cover navigation between target listing, probing and
+// injection. Only compare protocol and host, never send URL paths or bootstrap tokens.
+function documentGuard(url) {
+  const { protocol, host } = new URL(url);
+  const sameHost = `location.protocol === ${JSON.stringify(protocol)} && location.host === ${JSON.stringify(host)}`;
+  if (protocol === 'plugin:') return sameHost;
+  // These Hub preload APIs are present in both local and SSH windows. Never call them.
+  return `${sameHost} && window.top === window && document.readyState !== 'loading' &&
+    window.electronNative && (typeof window.nativeNotifications?.send === 'function' ||
+    typeof window.nativeStorage?.getItems === 'function')`;
 }
 
 function getDefaultAntigravityAppDataDir() {
@@ -186,6 +201,10 @@ function runCdpCommands(wsUrl, commands, timeoutMs = 8000) {
       if (!msg.id || !pending.has(msg.id)) return;
       const idx = pending.get(msg.id);
       pending.delete(msg.id);
+      // Protocol errors and page exceptions can contain user text or tokens.
+      if (msg.error || !msg.result || msg.result.exceptionDetails) {
+        return finish(new Error(msg.error ? 'CDP protocol error' : 'CDP evaluation failed'));
+      }
       results[idx] = msg;
       if (pending.size === 0) finish(null, results);
     });
@@ -200,106 +219,56 @@ function runCdpCommands(wsUrl, commands, timeoutMs = 8000) {
   });
 }
 
-/**
- * Inject or hot-update a target window/frame based on payload content hash and dynamic
- * companion auto-yield state (re-evaluating when an external i18n runtime such as Obsidian Prism
- * activates or deactivates after initial injection).
- * Accepts either a `{ payload, hash, companionAutoYield }` bundle object or a raw payload string.
- */
-async function ensureTargetInjected(target, payloadOrBundle, registeredHashMap, log) {
-  const payload = typeof payloadOrBundle === 'string' ? payloadOrBundle : payloadOrBundle.payload;
-  const targetHash =
-    typeof payloadOrBundle === 'string' ? 'legacy' : payloadOrBundle.hash || 'legacy';
-  const autoYield =
-    typeof payloadOrBundle === 'string' ? true : payloadOrBundle.companionAutoYield !== false;
-
-  const wsUrl = target.webSocketDebuggerUrl;
+// Probe only the current document. Preloading via Page.addScriptToEvaluateOnNewDocument
+// would also affect unapproved child frames and future navigations.
+async function ensureTargetInjected(target, payloadOrBundle, registeredHashMap, log, options = {}) {
+  if (!shouldInjectTarget(target, options)) return false;
+  const bundle = typeof payloadOrBundle === 'string' ? { payload: payloadOrBundle } : payloadOrBundle;
+  const targetHash = bundle.hash || 'legacy';
+  const guard = documentGuard(target.url);
   const probeExpr = `(function () {
-    if (typeof window === 'undefined') return { hash: '', mode: '', externalActive: false };
+    if (!(${guard})) return { host: false };
     var hash = window.__agyI18nPayloadHash || (window.__agyDomTranslatorInitialized ? 'legacy' : '');
-    var mode = (window.__AGY_LAUNCHER_I18N_STATUS__ && window.__AGY_LAUNCHER_I18N_STATUS__.mode) || (window.__agyDomTranslatorInitialized ? 'full' : '');
+    var mode = window.__AGY_LAUNCHER_I18N_STATUS__?.mode || (window.__agyDomTranslatorInitialized ? 'full' : '');
     var externalActive = (${EXTERNAL_I18N_DETECT_EXPR})(window);
-    return { hash: hash, mode: mode, externalActive: Boolean(externalActive) };
+    var nativeZh = (${NATIVE_ZH_DETECT_EXPR})(window);
+    return { host: true, hash, mode, externalActive, nativeZh };
   })()`;
-  const probe = await runCdpCommands(wsUrl, [
-    {
+
+  async function probe() {
+    const [reply] = await runCdpCommands(target.webSocketDebuggerUrl, [{
       method: 'Runtime.evaluate',
-      params: {
-        expression: probeExpr,
-        returnByValue: true,
-        silent: true
-      }
-    }
-  ]);
-
-  const rawProbeVal = probe[0]?.result?.result?.value;
-  let currentHash = '';
-  let currentMode = '';
-  let externalActive = false;
-  if (rawProbeVal && typeof rawProbeVal === 'object') {
-    currentHash = String(rawProbeVal.hash || '');
-    currentMode = String(rawProbeVal.mode || '');
-    externalActive = Boolean(rawProbeVal.externalActive);
-  } else {
-    currentHash = String(rawProbeVal || '');
+      params: { expression: probeExpr, returnByValue: true, silent: true }
+    }]);
+    const state = reply.result.result?.value;
+    if (typeof state?.host !== 'boolean') throw new Error('CDP probe failed');
+    return state;
   }
 
-  const prevRegisteredHash =
-    registeredHashMap instanceof Map
-      ? registeredHashMap.get(target.id)
-      : registeredHashMap.has(target.id)
-        ? targetHash
-        : null;
+  const current = await probe();
+  if (!current.host) return false;
+  const desiredMode = bundle.companionAutoYield !== false && current.externalActive
+    ? 'companion-yielded'
+    : current.nativeZh ? 'native-zh' : 'full';
+  if (current.hash === targetHash && current.mode === desiredMode) return false;
 
-  const needsYieldTransition = Boolean(
-    autoYield &&
-      ((externalActive && currentMode === 'full') ||
-        (!externalActive && currentMode === 'companion-yielded'))
-  );
-
-  if (currentHash === targetHash && prevRegisteredHash === targetHash && !needsYieldTransition) {
-    return false;
+  registeredHashMap.delete(target.id);
+  await runCdpCommands(target.webSocketDebuggerUrl, [{
+    method: 'Runtime.evaluate',
+    params: { expression: `if (${guard}) {\n${bundle.payload}\n}`, silent: true }
+  }], 15000);
+  const confirmed = await probe();
+  if (!confirmed.host || confirmed.hash !== targetHash || confirmed.mode !== desiredMode) {
+    throw new Error('CDP localization state not confirmed');
   }
 
-  const isHotUpdate = Boolean(currentHash && currentHash !== targetHash);
-  const cmds = [];
-  if (prevRegisteredHash !== targetHash) {
-    cmds.push({ method: 'Page.enable' });
-    cmds.push({
-      method: 'Page.addScriptToEvaluateOnNewDocument',
-      params: { source: payload }
-    });
+  if (registeredHashMap instanceof Map) registeredHashMap.set(target.id, targetHash);
+  else registeredHashMap.add(target.id);
+  if (log) {
+    const action = current.hash && current.hash !== targetHash ? '已热更新词库' : '已确认汉化状态';
+    log('INFO', `${action} (${targetHash}) -> [${target.type}] ${desiredMode}`);
   }
-  if (currentHash !== targetHash || needsYieldTransition) {
-    cmds.push({
-      method: 'Runtime.evaluate',
-      params: {
-        expression: payload,
-        silent: true
-      }
-    });
-  }
-
-  if (cmds.length > 0) {
-    await runCdpCommands(wsUrl, cmds, 15000);
-    if (registeredHashMap instanceof Map) {
-      registeredHashMap.set(target.id, targetHash);
-    } else {
-      registeredHashMap.add(target.id);
-    }
-    if (log) {
-      const actionLabel = needsYieldTransition
-        ? externalActive
-          ? '已动态退让外部汉化'
-          : '已恢复内置汉化挂载'
-        : isHotUpdate
-          ? '已热更新词库'
-          : '已注入汉化脚本';
-      log('INFO', `${actionLabel} (${targetHash}) -> [${target.type}] ${target.title || target.url}`);
-    }
-    return true;
-  }
-  return false;
+  return true;
 }
 
 function isPidAlive(pid) {
@@ -515,6 +484,7 @@ async function startWatcher(portArg) {
   );
 
   const registeredHashes = new Map();
+  const retries = new Map();
   let everConnected = false;
   let lastConnectedAppPid = null;
   let consecutiveFailures = 0;
@@ -575,19 +545,25 @@ async function startWatcher(portArg) {
         loggedPostShipItWait = false;
 
         const activeIds = new Set();
+        targetFilterOptions.cdpPort = port;
         for (const target of targets) {
-          activeIds.add(target.id);
           if (!shouldInjectTarget(target, targetFilterOptions)) continue;
+          activeIds.add(target.id);
+          const retry = retries.get(target.id);
+          if (retry && Date.now() < retry.at) continue;
           try {
-            await ensureTargetInjected(target, built, registeredHashes, log);
+            await ensureTargetInjected(target, built, registeredHashes, log, targetFilterOptions);
+            retries.delete(target.id);
           } catch (_injectErr) {
-            // Target closed or navigated mid-injection; clear registration to retry next tick.
             registeredHashes.delete(target.id);
+            const delay = Math.min(30000, retry ? retry.delay * 2 : pollIntervalMs);
+            retries.set(target.id, { at: Date.now() + delay, delay });
+            if (!retry) log('WARN', `未确认汉化挂载 [${target.type}]，将限速重试`);
           }
         }
 
-        for (const id of Array.from(registeredHashes.keys())) {
-          if (!activeIds.has(id)) registeredHashes.delete(id);
+        for (const map of [registeredHashes, retries]) {
+          for (const id of map.keys()) if (!activeIds.has(id)) map.delete(id);
         }
       } catch (_pollErr) {
         // CDP port temporarily unreachable (app starting up, updating via ShipIt, or shutting down).
@@ -639,6 +615,7 @@ async function startWatcher(portArg) {
           if (decision.appPid) lastConnectedAppPid = decision.appPid;
           writeWatcherPid(port);
           registeredHashes.clear();
+          retries.clear();
           consecutiveFailures = 0;
           sawShipIt = false;
           shipItWaitChecks = 0;

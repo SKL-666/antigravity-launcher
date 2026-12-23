@@ -1,8 +1,8 @@
 {
   "id": "i18n-cdp",
   "name": "免改签名 CDP 运行时汉化",
-  "version": "2.1.0",
-  "description": "通过本机 CDP 调试接口动态注入社区最新中文词库，并后台自动检查更新词库，不修改 Antigravity.app 安装包与官方代码签名",
+  "version": "2.4.0",
+  "description": "自动识别原生简中，按需汉化界面、插件和通知。在线仅更新词条，使用随包校验的翻译引擎。",
   "priority": 30,
   "required": false,
   "platforms": ["darwin"],

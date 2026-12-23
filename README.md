@@ -9,10 +9,10 @@
 专为 macOS 打造的 Google Antigravity 轻量启动器 · 借鉴 [DeepSeek Harness](https://github.com/deepseek-ai/deepseek-harness) 一切皆插件理念
 
 <p>
-  <img src="https://img.shields.io/badge/macOS-12%2B-000000?style=flat-square&logo=apple&logoColor=white" alt="macOS 12+" />
+  <img src="https://img.shields.io/badge/macOS-13%2B-000000?style=flat-square&logo=apple&logoColor=white" alt="macOS 13+" />
   <img src="https://img.shields.io/badge/Node.js-%E2%89%A522-339933?style=flat-square&logo=nodedotjs&logoColor=white" alt="Node.js >= 22" />
   <img src="https://img.shields.io/badge/Dependencies-0-0ea5e9?style=flat-square" alt="Zero Dependencies" />
-  <img src="https://img.shields.io/badge/Version-v2.3.0-6366f1?style=flat-square" alt="Version v2.3.0" />
+  <img src="https://img.shields.io/badge/Version-v2.4.0-6366f1?style=flat-square" alt="Version v2.4.0" />
   <a href="./LICENSE"><img src="https://img.shields.io/badge/License-MIT-f59e0b?style=flat-square" alt="MIT License" /></a>
 </p>
 
@@ -49,8 +49,12 @@
 | 插件 | 版本 | 优先级 | 核心能力 |
 | :--- | :---: | :---: | :--- |
 | **`proxy`** | `v2.1.0` | `10` | 支持 `auto` / `fixed` / `off` 模式。默认通过 `scutil --proxy` 读取 macOS 系统代理（HTTP/HTTPS/SOCKS5 及绕过列表），未开启时回退默认值，自动注入环境变量与 Chromium 代理参数。 |
-| **`app-updater`** | `v1.1.0` | `15` | 后台节流（默认 6 小时）通过官方清单检查并自动升级 `agy` CLI；桌面端默认交由官方 `Squirrel.Mac` 增量更新，手动执行 `update-app --apply` 时支持下载官方 DMG、严格校验 Google 代码签名后原子替换。 |
-| **`i18n-cdp`** | `v2.1.0` | `30` | 通过本机 CDP 端口热注入 [Antigravity-Chinese-Localization](https://github.com/antigravity-cn-community/Antigravity-Chinese-Localization) 词库与防误翻 DOM 引擎，支持内置兜底词库（`v2.35.2`）、后台追更、自定义词库覆盖、免重启热更新、macOS 原生通知汉化、自重启后无感重挂与外部汉化伴侣自动退让。 |
+| **`app-updater`** | `v1.2.0` | `15` | 后台节流（默认 6 小时）通过官方清单检查并自动升级 `agy` CLI；桌面端默认交由官方 `Squirrel.Mac` 增量更新，手动执行 `update-app --apply` 时支持下载官方 DMG、先校验 Google 签名身份、应用标识和目标版本，再请求退出并替换，替换失败时尝试回滚。 |
+| **`i18n-cdp`** | `v2.4.0` | `30` | 通过本机 CDP 端口热注入 [Antigravity-Chinese-Localization](https://github.com/antigravity-cn-community/Antigravity-Chinese-Localization) 词库与防误翻 DOM 引擎，支持内置兜底词库（`v2.42.0`）、后台追更、自定义词库覆盖、免重启热更新、macOS 原生通知汉化、自重启后无感重挂与外部汉化伴侣自动退让。 |
+
+**v2.4.0 适配 Antigravity 2.43.0**。检测到原生简中已生效时，仅补译扩展简介、MCP 工具、斜杠候选、只读预览和通知。其他情况下继续使用完整汉化。CSV 与 TSV 的表格数据、内置浏览器的普通网页以及嵌入式文件预览均排除在外。守护进程会在当前文档中复核挂载结果。
+
+词库更新会比对同版本下的文件修订，仅导入校验通过的词条。引擎代码随启动器发布。升级后请完整退出 Antigravity，再用新版启动器打开一次以切换守护进程。
 
 > [!NOTE]
 > **已安装的技能、插件与 MCP 工具汉化**：`i18n-cdp` 随启动器离线提供「插件 → 已安装」中的简介、示例提示、只读预览介绍，以及 MCP 工具中文释义与 `/` 候选说明翻译；不改动任何 `SKILL.md`、插件清单、MCP 配置或聊天内容，且保留原始命令名与提示词。
@@ -75,7 +79,7 @@ flowchart LR
 
 ### 环境要求
 
-- **操作系统**：macOS 12+
+- **操作系统**：Antigravity 2.43.0 要求 macOS 13+，启动器自身最低版本为 macOS 12。
 - **客户端**：已安装官方 `/Applications/Antigravity.app`
 - **运行时**：Node.js ≥ 22（`.app` 入口会自动探测 Homebrew / fnm / nvm / volta / asdf / mise / `PATH` 中的可用版本）
 
@@ -137,7 +141,7 @@ bash bin/build-app.sh
 | `launcher.jsonl` / `launcher.previous.jsonl` | 有界滚动运行日志（自动脱敏凭据、代理密码与邮箱） |
 | `crash-reports/` | 致命错误诊断报告 |
 | `locks/` | 更新与词库任务原子文件锁 |
-| `vendor/antigravity-cn/` | 在线追更后的最新词库（优先于内置兜底词库） |
+| `vendor/antigravity-cn/dictionary-v24.json` | 仅采用比内置版本更新且格式有效的数据快照。忽略旧版 JS 缓存。 |
 | `custom-dict.json` | 用户自定义词条覆盖（可选 JSON 对象） |
 | `state/` & `downloads/` | 更新节流状态、自重启冷却状态与预下载 DMG 缓存 |
 | `plugins/` | 用户自定义外部插件目录 |
@@ -218,7 +222,7 @@ node --no-warnings bin/launcher.js update-app
 node --no-warnings bin/launcher.js update-app --json
 node --no-warnings bin/launcher.js update-app --apply
 
-# 在线更新汉化词库（--check-only 仅比对远端版本，有新版才下载）
+# 在线更新汉化词库（--check-only 仅比较修订，不安装）
 node --no-warnings bin/launcher.js update-dict
 node --no-warnings bin/launcher.js update-dict --check-only
 
@@ -255,6 +259,7 @@ antigravity-launcher/
 │   └── i18n-cdp/                    # 免改签名 CDP 汉化与通知汉化插件
 ├── vendor/antigravity-cn/           # 内置兜底中文词库与 DOM 翻译引擎（MIT）
 ├── tests/
+│   ├── *-v24.js                     # v2.4 兼容性和更新回归测试
 │   ├── customizations.js            # 已安装扩展离线词库测试
 │   ├── run-gates.js                 # 静态架构门禁（manifest 一致性与零未注释空 catch）
 │   └── run-tests.js                 # 全量单元测试

@@ -8,7 +8,7 @@
 
 - **仓库**：https://github.com/antigravity-cn-community/Antigravity-Chinese-Localization
 - **许可证**：MIT License（完整许可证副本已随上游文件保留于 `vendor/antigravity-cn/LICENSE`）
-- **使用方式**：直接复用核心词库与防误翻 DOM 翻译构建器（仓库内置兜底词库版本为 `v2.35.2`），并支持在线拉取更新至 `~/.config/antigravity-launcher/vendor/antigravity-cn`。
+- **使用方式**：随包保留上游 [v2.42.0 的修订 ba43abe](https://github.com/antigravity-cn-community/Antigravity-Chinese-Localization/commit/ba43abe3275b036cd9de41e9e698771e0e1da38a)。`plugins/i18n-cdp/vendor.js` 校验内置引擎并解析词库数据。在线仅接收词条，更新内置引擎时须同步核对许可证、修订信息、哈希和页面保护规则。
 - **落地点**：
   - `vendor/antigravity-cn/`（内置兜底词库与 `dom-translator.js` / `build-injection.js`）
   - `plugins/i18n-cdp/payload.js`、`plugins/i18n-cdp/update-dict.js`、`plugins/i18n-cdp/auto-update-worker.js`

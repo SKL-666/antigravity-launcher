@@ -3,106 +3,100 @@
 const fs = require('fs');
 const path = require('path');
 const { execFileSync } = require('child_process');
-const { USER_VENDOR_DIR, resolveVendorDir, getDictVersion, buildInjectionPayload } = require('./payload');
-const { compareVersions } = require('../../kernel/macos');
+const {
+  USER_VENDOR_DIR, CACHE_FILE, REVIEWED, gitBlob, parseDictionary, newerThan, resolveVendorDir
+} = require('./vendor');
 
-const UPSTREAM_BASE =
-  'https://raw.githubusercontent.com/antigravity-cn-community/Antigravity-Chinese-Localization/master/';
-const FILES = [
-  { remote: 'LICENSE', local: 'LICENSE' },
-  { remote: 'package.json', local: 'package.json' },
-  { remote: 'src/dictionary.js', local: 'dictionary.js' },
-  { remote: 'src/dom-translator.js', local: 'dom-translator.js' },
-  { remote: 'src/build-injection.js', local: 'build-injection.js' }
-];
+const REPO = 'antigravity-cn-community/Antigravity-Chinese-Localization';
+const API = 'https://api.github.com/repos/' + REPO;
 
-function fetchTextWithCurl(url, proxyUrl, timeoutSec = 10) {
-  const args = ['-fsSL', '--connect-timeout', String(timeoutSec), '--max-time', String(timeoutSec * 2)];
+function fetchTextWithCurl(url, proxyInfo = {}) {
+  const args = ['-q', '-fsSL', '--proto', '=https', '--connect-timeout', '10', '--max-time', '30'];
+  const proxyUrl = proxyInfo?.httpsProxy || proxyInfo?.httpProxy || proxyInfo?.allProxy;
   if (proxyUrl) args.push('--proxy', proxyUrl);
   args.push(url);
-  return execFileSync('/usr/bin/curl', args, { encoding: 'utf8', stdio: ['ignore', 'pipe', 'pipe'] });
-}
-
-function downloadWithCurl(url, destPath, proxyUrl) {
-  const args = ['-fsSL', '--connect-timeout', '15', '--max-time', '60'];
-  if (proxyUrl) args.push('--proxy', proxyUrl);
-  args.push('-o', destPath, url);
-  execFileSync('/usr/bin/curl', args, { stdio: 'pipe' });
-}
-
-function checkRemoteDictVersion({ proxyInfo }) {
-  const proxyUrl = proxyInfo
-    ? proxyInfo.httpsProxy || proxyInfo.httpProxy || proxyInfo.allProxy || ''
-    : '';
-  const { dir, source } = resolveVendorDir();
-  const localVersion = getDictVersion(dir);
-  const pkgText = fetchTextWithCurl(`${UPSTREAM_BASE}package.json`, proxyUrl, 8);
-  const remotePkg = JSON.parse(pkgText);
-  const remoteVersion = remotePkg.version || '0.0.0';
-  return {
-    localVersion,
-    localSource: source,
-    remoteVersion,
-    hasUpdate: compareVersions(remoteVersion, localVersion) > 0
-  };
-}
-
-async function runUpdateDict({ proxyInfo, customDictPath, quiet = false, force = true }) {
-  const proxyUrl = proxyInfo
-    ? proxyInfo.httpsProxy || proxyInfo.httpProxy || proxyInfo.allProxy || ''
-    : '';
-  const logOut = (msg) => {
-    if (!quiet) console.log(msg);
-  };
-
-  logOut('=== Antigravity 汉化词库更新器 (i18n-cdp 插件) ===');
-  logOut(`代理来源: ${proxyInfo ? proxyInfo.source : 'none'} (${proxyUrl || '直连'})`);
-
-  if (!force) {
-    const check = checkRemoteDictVersion({ proxyInfo });
-    if (!check.hasUpdate) {
-      logOut(`当前词库已是最新版本 (v${check.localVersion})，无需下载。`);
-      return { updated: false, ...check };
-    }
-    logOut(`发现新词库版本: v${check.localVersion} -> v${check.remoteVersion}，开始更新...`);
-  }
-
-  const tmpDir = `${USER_VENDOR_DIR}.tmp-${Date.now()}`;
-  fs.mkdirSync(tmpDir, { recursive: true });
-
   try {
-    for (const f of FILES) {
-      const url = UPSTREAM_BASE + f.remote;
-      const out = path.join(tmpDir, f.local);
-      if (!quiet) process.stdout.write(`下载 ${f.remote} ... `);
-      downloadWithCurl(url, out, proxyUrl);
-      logOut(`OK (${fs.statSync(out).size} bytes)`);
-    }
-
-    const pkg = JSON.parse(fs.readFileSync(path.join(tmpDir, 'package.json'), 'utf8'));
-    const { buildDomTranslatorInjection } = require(path.join(tmpDir, 'build-injection.js'));
-    const assembled = buildDomTranslatorInjection();
-    new Function(assembled);
-
-    fs.mkdirSync(path.dirname(USER_VENDOR_DIR), { recursive: true });
-    if (fs.existsSync(USER_VENDOR_DIR)) {
-      fs.rmSync(USER_VENDOR_DIR, { recursive: true, force: true });
-    }
-    fs.renameSync(tmpDir, USER_VENDOR_DIR);
-
-    const verify = buildInjectionPayload({ customDictPath });
-    logOut(
-      `\n✅ 更新成功！当前词库版本: v${pkg.version}，共 ${verify.entryCount} 条词条（已保存至 ${USER_VENDOR_DIR}）。`
-    );
-    logOut('重启 Antigravity（通过中文启动器）即可生效。');
-    return { updated: true, ...verify };
+    return execFileSync('/usr/bin/curl', args, { encoding: 'utf8', maxBuffer: 4 * 1024 * 1024 });
   } catch (err) {
-    if (fs.existsSync(tmpDir)) fs.rmSync(tmpDir, { recursive: true, force: true });
-    throw err;
+    // curl's default error includes the full command line (possibly proxy credentials).
+    throw new Error('无法获取上游词库信息，已保留本地词库 (curl ' + (err.status ?? 'error') + ')');
   }
 }
 
-module.exports = {
-  checkRemoteDictVersion,
-  runUpdateDict
-};
+function readPinnedFile(remote, name, expectedId, fetchText, proxyInfo) {
+  const url = 'https://raw.githubusercontent.com/' + REPO + '/' + remote + '/' + name;
+  const text = fetchText(url, proxyInfo);
+  if (gitBlob(text) !== expectedId) throw new Error(name + ' 与上游清单不一致，校验失败');
+  return text;
+}
+
+function checkRemoteDictVersion({ proxyInfo, userDir = USER_VENDOR_DIR, fetchText = fetchTextWithCurl } = {}) {
+  const local = resolveVendorDir(userDir);
+  // Resolve the commit once. A Git tree ID cannot be used as a raw file revision.
+  const commit = JSON.parse(fetchText(API + '/commits/master', proxyInfo));
+  const revision = commit.sha;
+  if (!/^[0-9a-f]{40}$/.test(revision)) throw new Error('上游提交信息无效');
+  const manifest = JSON.parse(fetchText(API + '/git/trees/' + revision + '?recursive=1', proxyInfo));
+  if (manifest.truncated || !Array.isArray(manifest.tree)) {
+    throw new Error('上游修订清单无效或不完整');
+  }
+  const files = new Map(manifest.tree.map(item => [item.path, item.sha]));
+  const fileId = name => {
+    const id = files.get(name);
+    if (!/^[0-9a-f]{40}$/.test(id)) throw new Error('上游修订清单缺少 ' + name);
+    return id;
+  };
+  if (fileId('LICENSE') !== REVIEWED.license) throw new Error('上游许可已变更，暂停更新，等待审核');
+  const enginePending = fileId('src/dom-translator.js') !== REVIEWED.translator ||
+    fileId('src/build-injection.js') !== REVIEWED.builder;
+  const dictionaryId = fileId('src/dictionary.js');
+  const check = {
+    localVersion: local.version, localSource: local.source, remoteVersion: local.version,
+    revision, dictionaryId, hasUpdate: false, enginePending
+  };
+  if (local.dictionaryId === dictionaryId) return check;
+
+  const pkg = JSON.parse(readPinnedFile(revision, 'package.json', fileId('package.json'), fetchText, proxyInfo));
+  if (pkg.license !== 'MIT' || !/^\d+\.\d+\.\d+$/.test(pkg.version)) {
+    throw new Error('上游许可证或版本无效');
+  }
+  const timestamp = Date.parse(commit.commit?.committer?.date);
+  if (!Number.isFinite(timestamp)) throw new Error('上游修订日期无效');
+  const hasUpdate = newerThan({ version: pkg.version, timestamp }, local);
+  return { ...check, remoteVersion: pkg.version, timestamp, hasUpdate, stale: !hasUpdate };
+}
+
+async function runUpdateDict({
+  proxyInfo, quiet = false, checkOnly = false, userDir = USER_VENDOR_DIR, fetchText = fetchTextWithCurl
+} = {}) {
+  const check = checkRemoteDictVersion({ proxyInfo, userDir, fetchText });
+  const { revision, dictionaryId, timestamp, remoteVersion: version } = check;
+  const log = message => { if (!quiet) console.log(message); };
+  if (check.enginePending) log('上游翻译脚本有变化，等待审核，继续使用内置引擎。');
+  if (!check.hasUpdate) {
+    log(check.stale ? '上游修订滞后，保留当前词库。' : '当前词库数据已是最新版本 (v' + check.localVersion + ')。');
+    return { ...check, updated: false };
+  }
+  log('发现词库更新 v' + version + ' @ ' + revision.slice(0, 10));
+  if (checkOnly) return { ...check, updated: false };
+
+  const source = readPinnedFile(revision, 'src/dictionary.js', dictionaryId, fetchText, proxyInfo);
+  const { dictionary, coreWords } = parseDictionary(source);
+  const entryCount = Object.keys(dictionary).length;
+  const snapshot = JSON.stringify({ version, revision, timestamp, dictionaryId, dictionary, coreWords });
+  fs.mkdirSync(userDir, { recursive: true });
+  const tempDir = fs.mkdtempSync(path.join(userDir, '.staging-'));
+  try {
+    const staged = path.join(tempDir, CACHE_FILE);
+    fs.writeFileSync(staged, snapshot, { mode: 0o600 });
+    if (resolveVendorDir(tempDir).revision !== revision) throw new Error('词库暂存校验失败');
+    // Single-file atomic publication. All failures before rename preserve the old snapshot.
+    fs.renameSync(staged, path.join(userDir, CACHE_FILE));
+  } finally {
+    fs.rmSync(tempDir, { recursive: true, force: true });
+  }
+  log('汉化词库已更新，共 ' + entryCount + ' 条，守护进程将自动加载。');
+  return { ...check, updated: true, version, entryCount };
+}
+
+module.exports = { checkRemoteDictVersion, runUpdateDict };

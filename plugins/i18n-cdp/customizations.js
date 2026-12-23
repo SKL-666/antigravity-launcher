@@ -78,7 +78,7 @@ function customizationText(descriptions, tools) {
 
 // The upstream translator deliberately skips Markdown. Only visit the two
 // read-only preview surfaces, never agent messages, source editors or code.
-function installPreviewTranslations(entries) {
+function installPreviewTranslations(entries, supplement) {
   if (typeof MutationObserver !== 'function' || typeof location === 'undefined') return;
   const scope = '[data-testid="doc-row-modal"] [data-markdown-root], #plugin-detail-tabpanel section[aria-label] [data-markdown-root]';
   const excluded = 'pre, code, kbd, samp, textarea, input, [contenteditable="true"], [data-language], [data-testid="markdown-code-block-preview"]';
@@ -110,9 +110,9 @@ function installPreviewTranslations(entries) {
     if (['with', ', not', '(for example', ': row'].includes(key) && !file?.includes('/cua-driver/')) return;
     node.nodeValue = original.replace(original.trim(), () => zh);
   }
-  function scan(root) {
+  function scan(root, visitText = translate) {
     const walker = document.createTreeWalker(root, NodeFilter.SHOW_TEXT);
-    for (let n = walker.nextNode(); n; n = walker.nextNode()) translate(n);
+    for (let n = walker.nextNode(); n; n = walker.nextNode()) visitText(n);
   }
   function visit(node) {
     if (!node.isConnected) return;
@@ -124,24 +124,46 @@ function installPreviewTranslations(entries) {
     }
   }
   const active = () => /^\/customizations(?:\/|$)/.test(location.pathname);
+  // On a natively localized client, scan only launcher-specific surfaces.
+  // Slash suggestions also appear outside the Customizations route.
+  function supplementNode(node) {
+    if (!supplement || !node.isConnected) return;
+    const menu = '[data-testid="menu-option-description"]';
+    const selector = active()
+      ? menu + ', [data-testid="customization-card"], [data-testid="plugin-suggested-prompt-row"], [data-testid="mcp-server-row"], p.leading-relaxed, span.truncate[title], button[aria-label], span[data-tooltip-id][aria-label]'
+      : menu;
+    const allowed = el => el?.closest(selector) && !el.closest(excluded + ', [data-testid="user-message-content"], [data-markdown-root], [data-testid="csv-scroll-viewport"]');
+    const apply = text => { if (allowed(text.parentElement)) supplement(text); };
+    if (node.nodeType === Node.TEXT_NODE) apply(node);
+    else if (node.nodeType === Node.ELEMENT_NODE && node.closest(selector)) scan(node, apply);
+    else node.querySelectorAll?.(selector).forEach(el => scan(el, apply));
+  }
   if (active()) document.querySelectorAll(scope).forEach(scan);
+  supplementNode(document);
   new MutationObserver(records => {
-    if (!active()) return;
+    const previews = active();
+    if (!previews && !supplement) return;
+    const update = node => {
+      if (previews) visit(node);
+      supplementNode(node);
+    };
     for (const record of records) {
-      if (record.type === 'characterData') visit(record.target);
-      else record.addedNodes.forEach(visit);
+      if (record.type === 'characterData') update(record.target);
+      else record.addedNodes.forEach(update);
     }
   }).observe(document, { childList: true, characterData: true, subtree: true });
 }
 
-function withCustomizations(source, descriptions, tools, intros) {
-  const hook = /function translateTextNode\(node\)\s*\{/;
+function withCustomizations(source, descriptions, tools, intros, conditional = false) {
+  const hook = /^ *function translateTextNode\(node\)\s*\{/m;
   // Leave a future incompatible upstream engine functional.
   if (!hook.test(source)) return source;
+  const translator = source.replace(hook, '$&\n    if (handleCustomizationText(node)) return;');
   return `const customizationDescriptions = ${JSON.stringify(descriptions)};
     const handleCustomizationText = (${customizationText})(customizationDescriptions, ${JSON.stringify(tools)});
-    ${source.replace(hook, '$&\n    if (handleCustomizationText(node)) return;')}
-    (${installPreviewTranslations})({ ...customizationDescriptions, ...${JSON.stringify(intros)} });`;
+    ${conditional ? 'if (!nativeZh) {\n' + translator + '\n}' : translator}
+    (${installPreviewTranslations})({ ...customizationDescriptions, ...${JSON.stringify(intros)} },
+      ${conditional ? 'nativeZh ? handleCustomizationText : null' : 'null'});`;
 }
 
 module.exports = { customizationText, installPreviewTranslations, withCustomizations };

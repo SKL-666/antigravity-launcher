@@ -10,6 +10,7 @@ const {
   readUpdateState,
   writeUpdateState,
   checkAppUpdates,
+  formatUpdateStatus,
   updateAgyCli,
   downloadDesktopDmg
 } = require('./updater');
@@ -47,17 +48,19 @@ async function main() {
 
         log(
           'INFO',
-          `版本检查: Desktop ${info.desktop.localVersion} -> ${info.desktop.remoteVersion || '?'}, CLI ${info.cli.localVersion || 'none'} -> ${info.cli.remoteVersion || '?'}`
+          `版本检查: Desktop ${formatUpdateStatus(info.desktop)}, CLI ${formatUpdateStatus(info.cli)}`
         );
 
         if (pluginCfg.autoUpdateCli !== false && info.cli.hasUpdate) {
           try {
-            const res = updateAgyCli(info.cli.path, proxyInfo);
-            log('INFO', `agy CLI 自动更新完成: v${info.cli.localVersion} -> v${res.newVersion}`);
-            showMacNotification(
-              `Antigravity CLI (agy) 已自动更新至 v${res.newVersion}`,
-              '反重力 CLI 自动更新'
-            );
+            const res = updateAgyCli(info.cli.path, proxyInfo, info.cli.remoteVersion);
+            if (!res.skipped) {
+              log('INFO', `agy CLI 自动更新完成: v${info.cli.localVersion} -> v${res.newVersion}`);
+              showMacNotification(
+                `Antigravity CLI (agy) 已自动更新至 v${res.newVersion}`,
+                '反重力 CLI 自动更新'
+              );
+            }
           } catch (cliErr) {
             log('WARN', `agy CLI 自动更新失败: ${cliErr.message}`);
           }
@@ -82,7 +85,10 @@ async function main() {
             });
             log('INFO', `已预下载官方桌面端安装包: ${dmgPath}`);
             showMacNotification(
-              `Antigravity v${info.desktop.remoteVersion} 官方安装包已就绪，下次重启启动器时将自动完成更新`,
+              `Antigravity v${info.desktop.remoteVersion} 已下载，` +
+                (pluginCfg.autoInstallPendingDesktopOnLaunch === true
+                  ? '下次冷启动时将校验并安装'
+                  : '可通过启动器手动校验并安装'),
               '反重力桌面端更新就绪'
             );
           }

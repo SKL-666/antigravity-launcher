@@ -10,6 +10,7 @@ const {
   findAgyCliPath,
   getLocalCliVersion,
   checkAppUpdates,
+  formatUpdateStatus,
   updateAgyCli,
   downloadDesktopDmg,
   installDesktopDmg
@@ -31,7 +32,7 @@ module.exports = {
     if (ctx.pluginConfig.autoInstallPendingDesktopOnLaunch !== true) return;
     if (ctx.macos.isAntigravityRunning(appPath)) return;
 
-    const locked = await ctx.lock.withLock('app-updater', { staleMs: 15 * 60 * 1000 }, () => {
+    const locked = await ctx.lock.withLock('app-updater', { staleMs: 15 * 60 * 1000 }, async () => {
       const state = readUpdateState();
       const pending = state.pendingDesktopUpdate;
       if (!pending || !pending.dmgPath || !fs.existsSync(pending.dmgPath)) return;
@@ -43,8 +44,11 @@ module.exports = {
         return;
       }
 
-      ctx.log('INFO', `冷启动前发现已预下载的官方安装包 v${pending.version}，开始校验签名并原子安装...`);
-      const res = installDesktopDmg(pending.dmgPath, appPath);
+      ctx.log('INFO', `冷启动前发现已预下载的官方安装包 v${pending.version}，开始校验签名和版本并安装...`);
+      const res = await installDesktopDmg(
+        pending.dmgPath, appPath, pending.version, () => !ctx.macos.isAntigravityRunning(appPath)
+      );
+      if (res.pending) return;
       delete state.pendingDesktopUpdate;
       state.lastInstalledDesktopVersion = res.installedVersion || pending.version;
       state.lastInstalledAt = Date.now();
@@ -105,12 +109,8 @@ module.exports = {
         console.log(JSON.stringify(info, null, 2));
       } else {
         console.log('=== 反重力 (Antigravity) 版本检查 ===\n');
-        console.log(
-          `• 桌面端 App: 本地 v${info.desktop.localVersion || '未知'} -> 官方最新 v${info.desktop.remoteVersion || '未知'} ${info.desktop.hasUpdate ? '(有新版本)' : '(已是最新)'}`
-        );
-        console.log(
-          `• CLI (agy) : 本地 v${info.cli.localVersion || '未安装'} -> 官方最新 v${info.cli.remoteVersion || '未知'} ${info.cli.hasUpdate ? '(有新版本)' : '(已是最新)'}`
-        );
+        console.log(`• 桌面端 App  ${formatUpdateStatus(info.desktop)}`);
+        console.log(`• CLI (agy)  ${formatUpdateStatus(info.cli)}`);
         if (info.desktop.downloadedDmgPath) {
           console.log(`• 已预下载安装包: ${info.desktop.downloadedDmgPath}`);
         }
@@ -123,11 +123,13 @@ module.exports = {
 
       if (info.cli.hasUpdate) {
         console.log(`正在更新 agy CLI: v${info.cli.localVersion} -> v${info.cli.remoteVersion} ...`);
-        const cliRes = updateAgyCli(info.cli.path, proxyInfo);
-        console.log(`✅ agy CLI 已更新至 v${cliRes.newVersion}`);
-        summary.cliUpdated = true;
+        const cliRes = updateAgyCli(info.cli.path, proxyInfo, info.cli.remoteVersion);
+        console.log(cliRes.skipped
+          ? `agy CLI 当前已是 v${cliRes.newVersion}，跳过更新`
+          : `✅ agy CLI 已更新至 v${cliRes.newVersion}`);
+        summary.cliUpdated = !cliRes.skipped;
       } else {
-        console.log(`ℹ️ agy CLI 已是最新 (v${info.cli.localVersion || '未安装'})`);
+        console.log(`ℹ️ agy CLI  ${formatUpdateStatus(info.cli)}`);
       }
 
       if (info.desktop.hasUpdate && info.desktop.dmgUrl) {
@@ -140,29 +142,21 @@ module.exports = {
         );
         console.log(`✅ 下载完成: ${dmgPath}`);
 
-        if (ctx.macos.isAntigravityRunning(appPath)) {
-          console.log('检测到 Antigravity 正在运行，正在优雅退出后安装...');
-          const exited = await ctx.macos.quitAntigravityGracefully(appPath, 15000);
-          if (!exited) {
-            const state = readUpdateState();
-            writeUpdateState({
-              ...state,
-              pendingDesktopUpdate: {
-                version: info.desktop.remoteVersion,
-                dmgPath,
-                downloadedAt: Date.now()
-              }
-            });
-            console.log(
-              '⚠️ 当前 Antigravity 未能在 15 秒内退出，已保存安装包，下次重启启动器时将自动完成更新。'
-            );
-            return summary;
-          }
-        }
-
-        console.log('正在校验 Google 代码签名并原子安装至 /Applications/Antigravity.app ...');
-        const inst = installDesktopDmg(dmgPath, appPath);
+        console.log('正在校验 Google 签名、应用标识及版本...');
+        const inst = await installDesktopDmg(dmgPath, appPath, info.desktop.remoteVersion, async () => {
+          if (!ctx.macos.isAntigravityRunning(appPath)) return true;
+          console.log('安装包校验通过，正在请求 Antigravity 退出...');
+          return ctx.macos.quitAntigravityGracefully(appPath, 15000);
+        });
         const state = readUpdateState();
+        if (inst.pending) {
+          writeUpdateState({
+            ...state,
+            pendingDesktopUpdate: { version: info.desktop.remoteVersion, dmgPath, downloadedAt: Date.now() }
+          });
+          console.log('⚠️ 客户端未退出，已保留安装包。退出客户端后可重新执行更新。');
+          return summary;
+        }
         delete state.pendingDesktopUpdate;
         state.lastInstalledDesktopVersion = inst.installedVersion;
         state.lastInstalledAt = Date.now();
@@ -170,7 +164,7 @@ module.exports = {
         console.log(`✅ Antigravity 桌面端已更新至 v${inst.installedVersion}（官方签名完整）`);
         summary.desktopUpdated = true;
       } else {
-        console.log(`ℹ️ Antigravity 桌面端已是最新 (v${info.desktop.localVersion})`);
+        console.log(`ℹ️ Antigravity 桌面端  ${formatUpdateStatus(info.desktop)}`);
       }
 
       return summary;
