@@ -21,6 +21,10 @@ A lightweight macOS launcher for Google Antigravity · Inspired by [DeepSeek Har
 </p>
 
 <p>
+  <a href="https://github.com/SKL-666/antigravity-launcher/releases/download/v2.4.0/Antigravity-Launcher-v2.4.0-macOS.zip"><strong>Download v2.4.0 for macOS (ZIP)</strong></a> · <a href="https://github.com/SKL-666/antigravity-launcher/releases/latest">Latest release</a>
+</p>
+
+<p>
   <a href="#features">Features</a> ·
   <a href="#built-in-plugins">Built-in Plugins</a> ·
   <a href="#quick-start">Quick Start</a> ·
@@ -83,7 +87,24 @@ flowchart LR
 - **Client**: Official `/Applications/Antigravity.app` installed
 - **Runtime**: Node.js ≥ 22 (the `.app` wrapper automatically discovers Node ≥ 22 from Homebrew, fnm, nvm, volta, asdf, mise, or `PATH`)
 
-### Build & Run
+### Install from GitHub Releases
+
+1. [Download the v2.4.0 ZIP](https://github.com/SKL-666/antigravity-launcher/releases/download/v2.4.0/Antigravity-Launcher-v2.4.0-macOS.zip). To verify it, run `shasum -a 256 ~/Downloads/Antigravity-Launcher-v2.4.0-macOS.zip` in Terminal and compare the result with the SHA-256 in the [v2.4.0 release notes](https://github.com/SKL-666/antigravity-launcher/releases/tag/v2.4.0). Adjust the path if you saved the ZIP elsewhere.
+2. Save your work and quit Antigravity with **⌘Q**. Unzip the download and drag `Antigravity 中文启动器.app` into **Applications**. If upgrading, replace only the old launcher. Keep the official `Antigravity.app` and your existing configuration.
+3. Double-click `Antigravity 中文启动器.app` to start Antigravity with the launcher.
+
+### If macOS can’t verify the developer
+
+The launcher uses an ad hoc signature and hasn’t been notarized by Apple. Only proceed if you trust the source and the ZIP checksum matches.
+
+1. Dismiss the alert, then open **Apple menu → System Settings → Privacy & Security**.
+2. Scroll down to **Security**, find the message for **Antigravity 中文启动器**, and click **Open Anyway**. Authenticate if prompted, then click **Open** to confirm.
+3. If the button is missing, try opening the launcher again and return to Settings. The button is available for about an hour after an attempt. See [Apple’s guide](https://support.apple.com/guide/mac-help/mh40616/mac).
+
+> [!WARNING]
+> If the checksum differs or macOS says the app is damaged or will harm your Mac, **stop and do not open it**. See [Apple’s guidance on security alerts](https://support.apple.com/en-us/102445).
+
+### Build from source (optional)
 
 ```bash
 # 1. Clone the repository
@@ -99,7 +120,7 @@ This creates `Antigravity 中文启动器.app` in the repository root (gitignore
 > [!TIP]
 > **Single-copy deployment**: Keep only **one** copy of `Antigravity 中文启动器.app` on your Mac. Keeping it inside the project folder allows Spotlight indexing and in-place rebuilds via `bash bin/build-app.sh`. If you prefer `/Applications`, move it there rather than keeping duplicates to avoid duplicate Spotlight entries sharing the same `CFBundleIdentifier` (`local.antigravity.cn-launcher`).
 
-### Shortcut `.command` Scripts
+### Shortcut `.command` Scripts in the Source Repository
 
 | Script | Action |
 | :--- | :--- |

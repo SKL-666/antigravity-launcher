@@ -21,6 +21,10 @@
 </p>
 
 <p>
+  <a href="https://github.com/SKL-666/antigravity-launcher/releases/download/v2.4.0/Antigravity-Launcher-v2.4.0-macOS.zip"><strong>下载 macOS 版 v2.4.0（ZIP）</strong></a> · <a href="https://github.com/SKL-666/antigravity-launcher/releases/latest">最新发行版</a>
+</p>
+
+<p>
   <a href="#核心特性">核心特性</a> ·
   <a href="#内置插件">内置插件</a> ·
   <a href="#快速开始">快速开始</a> ·
@@ -83,7 +87,24 @@ flowchart LR
 - **客户端**：已安装官方 `/Applications/Antigravity.app`
 - **运行时**：Node.js ≥ 22（`.app` 入口会自动探测 Homebrew / fnm / nvm / volta / asdf / mise / `PATH` 中的可用版本）
 
-### 安装与构建
+### 从 GitHub Release 安装
+
+1. [直接下载 v2.4.0 压缩包](https://github.com/SKL-666/antigravity-launcher/releases/download/v2.4.0/Antigravity-Launcher-v2.4.0-macOS.zip)。如需校验，在终端运行 `shasum -a 256 ~/Downloads/Antigravity-Launcher-v2.4.0-macOS.zip`，将结果与 [v2.4.0 更新说明](https://github.com/SKL-666/antigravity-launcher/releases/tag/v2.4.0)中的 SHA-256 比对。若文件保存在其他位置，请替换命令中的路径。
+2. 保存工作，按 **⌘Q** 完全退出 Antigravity。解压后，将 `Antigravity 中文启动器.app` 拖入「应用程序」。升级时只替换旧启动器，保留官方 `Antigravity.app` 和现有配置。
+3. 双击 `Antigravity 中文启动器.app`，由启动器打开 Antigravity。
+
+### 首次打开时提示「无法验证开发者」
+
+启动器采用临时签名（ad hoc），未经 Apple 公证。请先确认下载来源可信，且压缩包校验值一致，再按以下步骤操作。
+
+1. 关闭提示窗口，打开 **苹果菜单 → 系统设置 → 隐私与安全性**（部分系统显示为「隐私与安全」）。
+2. 向下滚动到「安全性」，找到 **Antigravity 中文启动器** 的拦截提示，点按 **「仍要打开」**。按系统提示完成身份验证，再点按「打开」确认。
+3. 如果看不到按钮，请重新双击启动器，再回到系统设置。该按钮通常只在尝试打开后约一小时内显示，详见 [Apple 使用手册](https://support.apple.com/zh-cn/guide/mac-help/mh40616/mac)。
+
+> [!WARNING]
+> 如果校验值不一致，或 macOS 提示应用「已损坏」或「将损坏你的电脑」，**请停止操作，不要强行打开**。参阅 [Apple 安全提醒说明](https://support.apple.com/zh-cn/102445)。
+
+### 从源码构建（可选）
 
 ```bash
 # 1. 克隆仓库
@@ -99,7 +120,7 @@ bash bin/build-app.sh
 > [!TIP]
 > **单副本部署建议**：建议本机只保留一份 `Antigravity 中文启动器.app`。保留在项目目录中即可被 Spotlight 正常索引，源码更新后重新运行 `bash bin/build-app.sh` 即可原地生效；若习惯放入 `/Applications`，请直接移动而非保留两份副本，避免共用同一 `CFBundleIdentifier`（`local.antigravity.cn-launcher`）造成 Spotlight 重复条目。
 
-### 根目录快捷脚本
+### 源码仓库中的快捷脚本
 
 | 脚本文件 | 作用 |
 | :--- | :--- |
