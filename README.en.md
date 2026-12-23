@@ -13,6 +13,7 @@ A lightweight macOS launcher for Google Antigravity · Inspired by [DeepSeek Har
   <img src="https://img.shields.io/badge/Node.js-%E2%89%A522-339933?style=flat-square&logo=nodedotjs&logoColor=white" alt="Node.js >= 22" />
   <img src="https://img.shields.io/badge/Dependencies-0-0ea5e9?style=flat-square" alt="Zero Dependencies" />
   <img src="https://img.shields.io/badge/Version-v2.4.0-6366f1?style=flat-square" alt="Version v2.4.0" />
+  <img src="https://img.shields.io/badge/Maintenance-Archived-lightgrey?style=flat-square" alt="Maintenance archived" />
   <a href="./LICENSE"><img src="https://img.shields.io/badge/License-MIT-f59e0b?style=flat-square" alt="MIT License" /></a>
 </p>
 
@@ -20,8 +21,19 @@ A lightweight macOS launcher for Google Antigravity · Inspired by [DeepSeek Har
   <a href="./README.md">简体中文</a> · <strong>English</strong>
 </p>
 
+</div>
+
+> [!IMPORTANT]
+> **This project is archived. v2.4.0 is the final release.** Maintenance has ended. There will be no further features, bug fixes, or compatibility updates for new versions of Antigravity.
+>
+> Google Antigravity now supports Simplified Chinese natively and has improved how it loads the development environment and handles app updates. These changes address the main reasons we built the launcher. We recommend that new users install the [official Google Antigravity app](https://antigravity.google/) directly.
+>
+> Past releases remain available for download and may be incompatible with future versions of Antigravity. The source code remains available for reference. You’re welcome to fork the project and continue development under the [MIT License](./LICENSE). Thank you for using and supporting the launcher!
+
+<div align="center">
+
 <p>
-  <a href="https://github.com/SKL-666/antigravity-launcher/releases/download/v2.4.0/Antigravity-Launcher-v2.4.0-macOS.zip"><strong>Download v2.4.0 for macOS (ZIP)</strong></a> · <a href="https://github.com/SKL-666/antigravity-launcher/releases/latest">Latest release</a>
+  <a href="https://github.com/SKL-666/antigravity-launcher/releases/download/v2.4.0/Antigravity-Launcher-v2.4.0-macOS.zip"><strong>Download v2.4.0 for macOS (ZIP)</strong></a> · <a href="https://github.com/SKL-666/antigravity-launcher/releases/tag/v2.4.0">Final release</a>
 </p>
 
 <p>

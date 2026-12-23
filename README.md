@@ -13,6 +13,7 @@
   <img src="https://img.shields.io/badge/Node.js-%E2%89%A522-339933?style=flat-square&logo=nodedotjs&logoColor=white" alt="Node.js >= 22" />
   <img src="https://img.shields.io/badge/Dependencies-0-0ea5e9?style=flat-square" alt="Zero Dependencies" />
   <img src="https://img.shields.io/badge/Version-v2.4.0-6366f1?style=flat-square" alt="Version v2.4.0" />
+  <img src="https://img.shields.io/badge/Maintenance-Archived-lightgrey?style=flat-square" alt="已归档，停止维护" />
   <a href="./LICENSE"><img src="https://img.shields.io/badge/License-MIT-f59e0b?style=flat-square" alt="MIT License" /></a>
 </p>
 
@@ -20,8 +21,19 @@
   <strong>简体中文</strong> · <a href="./README.en.md">English</a>
 </p>
 
+</div>
+
+> [!IMPORTANT]
+> **项目已归档，v2.4.0 为最终版本。** 本项目已停止维护，今后不再发布功能更新、修复问题或适配新版 Antigravity。
+>
+> Google Antigravity 已原生支持简体中文，并改进了开发环境加载和应用更新机制。启动器最初要解决的主要问题已有官方解决方案，建议新用户直接使用 [Google Antigravity 官方客户端](https://antigravity.google/)。
+>
+> 历史版本仍可下载，但无法保证与未来版本的 Antigravity 兼容。源码保留供学习和参考，欢迎遵循 [MIT 许可证](./LICENSE) 复刻和继续开发。感谢大家的使用与支持！
+
+<div align="center">
+
 <p>
-  <a href="https://github.com/SKL-666/antigravity-launcher/releases/download/v2.4.0/Antigravity-Launcher-v2.4.0-macOS.zip"><strong>下载 macOS 版 v2.4.0（ZIP）</strong></a> · <a href="https://github.com/SKL-666/antigravity-launcher/releases/latest">最新发行版</a>
+  <a href="https://github.com/SKL-666/antigravity-launcher/releases/download/v2.4.0/Antigravity-Launcher-v2.4.0-macOS.zip"><strong>下载 macOS 版 v2.4.0（ZIP）</strong></a> · <a href="https://github.com/SKL-666/antigravity-launcher/releases/tag/v2.4.0">最终发行版</a>
 </p>
 
 <p>
